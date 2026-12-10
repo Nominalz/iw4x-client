@@ -7,7 +7,7 @@ namespace Components
 		// Part of the screen the soldier stands in (fractions of the screen size)
 		constexpr auto BOX_X = 0.0f;
 		constexpr auto BOX_Y = 0.18f;
-		constexpr auto BOX_W = 0.28f;
+		constexpr auto BOX_W = 0.31f;
 		constexpr auto BOX_H = 0.70f;
 
 		// How far the soldier is turned towards the menu, and the camera's field of view (radians)
@@ -15,17 +15,202 @@ namespace Components
 		constexpr auto FOV = 0.35f;
 	}
 
+	namespace
+	{
+		// The game's saved player data (found in LiveStorage_GetStat, first controller)
+		constexpr auto PLAYER_DATA = 0x1AD3694;
+		constexpr auto PLAYER_DATA_SIZE = 0x1FFCu;
+
+		struct WeaponModel
+		{
+			const char* weapon;
+			const char* model;
+			const char* camoBase; // prefix of the camouflaged versions
+		};
+
+		constexpr WeaponModel WEAPONS[] =
+		{
+			{ "m4", "weapon_m4" }, { "famas", "weapon_famas", "weapon_famas_f1" }, { "scar", "weapon_scar_h" },
+			{ "tavor", "weapon_tavor" }, { "fal", "weapon_fn_fal" }, { "m16", "weapon_m16" },
+			{ "masada", "weapon_magpul_masada_dust", "weapon_magpul_masada" }, { "fn2000", "weapon_fn2000" },
+			{ "ak47", "weapon_ak47_tactical" }, { "ak47classic", "weapon_ak47_classic" }, { "ak74u", "weapon_ak74u" },
+			{ "peacekeeper", "worldmodel_bo2_peacekeeper" },
+			{ "mp5k", "weapon_mp5k" }, { "ump45", "weapon_ump45" }, { "kriss", "weapon_kriss" }, { "p90", "weapon_p90" },
+			{ "uzi", "weapon_mini_uzi" },
+			{ "sa80", "weapon_sa80_lmg" }, { "rpd", "weapon_rpd" }, { "mg4", "weapon_mg4" },
+			{ "aug", "weapon_steyr_lmg", "weapon_steyr" }, { "m240", "weapon_m240" },
+			{ "barrett", "weapon_m82" }, { "wa2000", "weapon_wa2000" }, { "m21", "weapon_m14ebr_tan", "weapon_m14ebr" },
+			{ "cheytac", "weapon_cheytac" }, { "dragunov", "weapon_dragunov" }, { "m40a3", "weapon_m40a3" },
+			{ "usp", "weapon_usp" }, { "coltanaconda", "weapon_colt_anaconda" }, { "beretta", "weapon_beretta" },
+			{ "deserteagle", "weapon_desert_eagle_tactical" }, { "deserteaglegold", "weapon_desert_eagle_gold" },
+			{ "pp2000", "weapon_pp2000" }, { "glock", "weapon_glock_green" }, { "beretta393", "weapon_beretta_393" },
+			{ "tmp", "weapon_mp9" },
+			{ "spas12", "weapon_spas12" }, { "aa12", "weapon_aa12", "weapon_aa12_2" }, { "striker", "weapon_striker" },
+			{ "ranger", "weapon_sawed_off_double_barrel" }, { "m1014", "weapon_benelli_super_90" },
+			{ "model1887", "weapon_model1887" },
+			{ "at4", "weapon_at4" }, { "rpg", "weapon_rpg7" }, { "stinger", "weapon_stinger" },
+			{ "javelin", "weapon_javelin" }, { "m79", "weapon_m79" }, { "riotshield", "weapon_riot_shield_mp" },
+		};
+
+		bool IsOneOf(const std::string& value, std::initializer_list<const char*> options)
+		{
+			return std::any_of(options.begin(), options.end(), [&](const char* option) { return value == option; });
+		}
+
+		std::string Upper(std::string text)
+		{
+			std::transform(text.begin(), text.end(), text.begin(), [](const unsigned char c) { return static_cast<char>(std::toupper(c)); });
+			return text;
+		}
+	}
+
 	CacPreview::Scene CacPreview::Current;
 	std::mutex CacPreview::SceneMutex;
 	std::string CacPreview::Problem;
 	bool CacPreview::WasOpen = false;
 	int CacPreview::OpenedAt = 0;
+	int CacPreview::DrawnAt = 0;
+	std::string CacPreview::SceneKey;
+	std::string CacPreview::Slot = "primary";
+	std::string CacPreview::LastReport;
+	int CacPreview::Reports = 0;
 	bool CacPreview::Framed = false;
 	D3DXMATRIX CacPreview::Framing;
 	float CacPreview::CameraDistance = 0.0f;
 
+	// Reads one weapon of a custom class, using the game's own description of the player data
+	CacPreview::Loadout CacPreview::ReadClass(const char* array, const int index, const int slot)
+	{
+		Loadout loadout;
+		loadout.weapon.clear();
+
+		const auto* data = reinterpret_cast<const std::uint8_t*>(PLAYER_DATA);
+		const auto* set = Game::DB_FindXAssetHeader(Game::XAssetType::ASSET_TYPE_STRUCTUREDDATADEF, "mp/playerdata.def").structuredDataDefSet;
+		if (!set) return loadout;
+
+		const Game::StructuredDataDef* def = nullptr;
+		for (auto i = 0u; i < set->defCount; ++i)
+		{
+			if (set->defs[i].version == *reinterpret_cast<const int*>(data)) def = &set->defs[i];
+		}
+		if (!def) return loadout;
+
+		auto type = def->rootType;
+		auto offset = 0u;
+
+		const auto member = [&](const char* name)
+		{
+			if (type.type != Game::DATA_STRUCT) return false;
+
+			const auto& entry = def->structs[type.u.structIndex];
+			for (auto i = 0; i < entry.propertyCount; ++i)
+			{
+				if (!std::strcmp(entry.properties[i].name, name))
+				{
+					offset += entry.properties[i].offset;
+					type = entry.properties[i].type;
+					return true;
+				}
+			}
+			return false;
+		};
+
+		const auto element = [&](const int number)
+		{
+			if (type.type != Game::DATA_INDEXED_ARRAY) return false;
+
+			const auto& entry = def->indexedArrays[type.u.indexedArrayIndex];
+			if (number < 0 || number >= entry.arraySize) return false;
+
+			offset += entry.elementSize * number;
+			type = entry.elementType;
+			return true;
+		};
+
+		const auto readEnum = [&]() -> std::string
+		{
+			if (type.type != Game::DATA_ENUM || offset + 2 > PLAYER_DATA_SIZE) return {};
+
+			const auto value = *reinterpret_cast<const std::uint16_t*>(data + offset);
+			const auto& entry = def->enums[type.u.enumIndex];
+			for (auto i = 0; i < entry.entryCount; ++i)
+			{
+				if (entry.entries[i].index == value) return entry.entries[i].string;
+			}
+			return {};
+		};
+
+		if (!member(array) || !element(index) || !member("weaponSetups") || !element(slot)) return loadout;
+
+		const auto setupType = type;
+		const auto setupOffset = offset;
+		const auto rewind = [&]
+		{
+			type = setupType;
+			offset = setupOffset;
+		};
+
+		if (member("weapon")) loadout.weapon = readEnum();
+		for (auto i = 0; i < 2; ++i)
+		{
+			rewind();
+			if (member("attachment") && element(i)) loadout.attachments[i] = readEnum();
+		}
+		rewind();
+		if (member("camo")) loadout.camo = readEnum();
+
+		return loadout;
+	}
+
+	// The menus keep the number of the class being edited in one of their variables
+	int CacPreview::FindClassIndex()
+	{
+		for (const auto& variable : Game::uiContext->localVars.table)
+		{
+			if (!variable.name || variable.type != Game::UILOCALVAR_INT) continue;
+
+			const auto name = Upper(variable.name);
+			if (name.find("CLASS") == std::string::npos) continue;
+			if (name.find("INDEX") == std::string::npos && name.find("NUM") == std::string::npos && name.find("ID") == std::string::npos) continue;
+
+			if (variable.u.integer >= 0 && variable.u.integer < 15) return variable.u.integer;
+		}
+		return 0;
+	}
+
+	std::string CacPreview::FocusedItem()
+	{
+		const auto* context = Game::uiContext;
+		const auto count = std::min<int>(context->openMenuCount, static_cast<int>(ARRAYSIZE(context->menuStack)));
+
+		for (auto i = count - 1; i >= 0; --i)
+		{
+			const auto* menu = context->menuStack[i];
+			if (!menu || !menu->items || !menu->window.name || std::string(menu->window.name).find("cac") == std::string::npos) continue;
+
+			for (auto k = 0; k < menu->itemCount; ++k)
+			{
+				const auto* item = menu->items[k];
+				if (!item || !(item->window.dynamicFlags[0] & 2)) continue; // has focus
+
+				return std::format("{}/{}/{}", menu->window.name, item->window.name ? item->window.name : "", item->text ? item->text : "");
+			}
+		}
+		return {};
+	}
+
+	// Temporary: records what the menus say, so class and weapon slot detection can be checked
+	void CacPreview::Report(const std::string& state)
+	{
+		if (state == LastReport || Reports >= 300) return;
+		LastReport = state;
+
+		std::ofstream file("cacpreview_class.txt", Reports++ ? std::ios::app : std::ios::trunc);
+		file << "=== " << Reports << " ===\n" << state;
+	}
+
 	// Finds the models and animations among the loaded assets
-	void CacPreview::LoadScene()
+	void CacPreview::LoadScene(const Loadout& loadout)
 	{
 		using Assets = std::unordered_map<std::string, void*>;
 		Assets models, anims;
@@ -72,22 +257,46 @@ namespace Components
 		Scene scene;
 		scene.body = static_cast<const Game::XModel*>(find(models, "mp_body_op_sniper_ghillie_forest"));
 		scene.head = static_cast<const Game::XModel*>(find(models, "head_op_sniper_ghillie_forest"));
-		scene.gun = static_cast<const Game::XModel*>(find(models, "weapon_m4"));
+		scene.loadout = loadout;
+		for (const auto& weapon : WEAPONS)
+		{
+			if (loadout.weapon != weapon.weapon) continue;
+
+			if (!loadout.camo.empty() && loadout.camo != "none")
+			{
+				const std::string base = weapon.camoBase ? weapon.camoBase : weapon.model;
+				scene.gun = static_cast<const Game::XModel*>(find(models, base + "_" + loadout.camo));
+			}
+			if (!scene.gun) scene.gun = static_cast<const Game::XModel*>(find(models, weapon.model));
+		}
+
+		// Pick how he stands for this kind of weapon
+		std::string stance = "pb_stand_alert";
+		if (loadout.Has("akimbo")) stance = "pb_stand_alert_akimbo";
+		else if (IsOneOf(loadout.weapon, { "usp", "coltanaconda", "beretta", "deserteagle", "deserteaglegold", "pp2000", "glock", "beretta393", "tmp" })) stance = "pb_stand_alert_pistol";
+		else if (IsOneOf(loadout.weapon, { "at4", "rpg", "stinger", "javelin" })) stance = "pb_stand_alert_rpg";
+		else if (loadout.weapon == "riotshield")
+		{
+			stance = "pb_stand_alert_shield";
+			scene.leftHanded = true;
+		}
+
 		scene.bodyBones = boneNames(scene.body);
 		scene.headBones = boneNames(scene.head);
-		scene.stance = loadAnim("pb_stand_alert");
+		scene.gunBones = boneNames(scene.gun);
+		scene.stance = loadAnim(stance);
+		if (!scene.stance.data) scene.stance = loadAnim("pb_stand_alert");
 		scene.draw = loadAnim("pt_stand_pullout_pose");
 
 		Problem.clear();
 		if (!scene.body || !scene.head || !scene.gun || !scene.stance.data || !scene.draw.data)
 		{
 			Problem = std::format("preview missing:{}{}{}{}{}", scene.body ? "" : " body", scene.head ? "" : " head",
-				scene.gun ? "" : " gun", scene.stance.data ? "" : " stance", scene.draw.data ? "" : " draw");
+				scene.gun ? "" : " gun for " + loadout.weapon, scene.stance.data ? "" : " stance", scene.draw.data ? "" : " draw");
 		}
 
 		const std::lock_guard _(SceneMutex);
 		Current = std::move(scene);
-		Framed = false;
 	}
 
 	// Reads one moment of an animation (the game's compressed XAnim format)
@@ -251,6 +460,27 @@ namespace Components
 			float value[3];
 			readFloats(value);
 			setOffset(index, value[0], value[1], value[2]);
+		}
+	}
+
+	// Mixes one pose into another; used to settle smoothly from the draw into the stance
+	void CacPreview::BlendPose(Pose& pose, const Pose& over, const float weight)
+	{
+		for (const auto& [name, source] : over)
+		{
+			auto& target = pose[name];
+			if (source.hasRotation)
+			{
+				if (target.hasRotation) D3DXQuaternionSlerp(&target.rotation, &target.rotation, &source.rotation, weight);
+				else target.rotation = source.rotation;
+				target.hasRotation = true;
+			}
+			if (source.hasOffset)
+			{
+				if (target.hasOffset) target.offset += (source.offset - target.offset) * weight;
+				else target.offset = source.offset;
+				target.hasOffset = true;
+			}
 		}
 	}
 
@@ -460,10 +690,12 @@ namespace Components
 		const auto stanceFrames = std::max<float>(scene.stance.data->numframes, 1.0f);
 		ApplyAnim(scene.stance, std::fmod(seconds * scene.stance.data->framerate, stanceFrames), pose);
 
-		const auto drawFrame = seconds * scene.draw.data->framerate;
+		const auto drawFrame = static_cast<float>(Game::Sys_Milliseconds() - DrawnAt) / 1000.0f * scene.draw.data->framerate;
 		if (drawFrame < scene.draw.data->numframes)
 		{
-			ApplyAnim(scene.draw, drawFrame, pose);
+			Pose draw;
+			ApplyAnim(scene.draw, drawFrame, draw);
+			BlendPose(pose, draw, std::clamp((scene.draw.data->numframes - drawFrame) / 8.0f, 0.0f, 1.0f));
 		}
 
 		const auto posed = PoseBody(scene, pose);
@@ -499,15 +731,52 @@ namespace Components
 		std::vector<D3DXMATRIX> headMoves, gunMoves;
 		if (scene.head && scene.head->baseMat) headMoves = follow(scene.head, scene.headBones);
 
-		const auto hand = std::find(scene.bodyBones.begin(), scene.bodyBones.end(), "tag_weapon_right");
-		if (scene.gun && scene.gun->baseMat && hand != scene.bodyBones.end())
+		// Places the weapon on a hand, hiding the attachments the class does not have
+		const auto hold = [&](const char* tag)
 		{
+			std::vector<D3DXMATRIX> moves;
+			const auto hand = std::find(scene.bodyBones.begin(), scene.bodyBones.end(), tag);
+			if (!scene.gun || !scene.gun->baseMat || hand == scene.bodyBones.end()) return moves;
+
+			const auto& grip = posed[hand - scene.bodyBones.begin()];
 			const auto rest = Transform(scene.gun->baseMat[0].quat, scene.gun->baseMat[0].trans);
-			D3DXMATRIX inverse, move;
+			D3DXMATRIX inverse, move, hidden;
 			D3DXMatrixInverse(&inverse, nullptr, &rest);
-			D3DXMatrixMultiply(&move, &inverse, &posed[hand - scene.bodyBones.begin()]);
-			gunMoves.assign(scene.gun->numBones, move);
-		}
+			D3DXMatrixMultiply(&move, &inverse, &grip);
+			moves.assign(scene.gun->numBones, move);
+
+			// A zero-sized transform makes the part's triangles vanish
+			D3DXMatrixScaling(&hidden, 0.0f, 0.0f, 0.0f);
+			hidden._41 = grip._41;
+			hidden._42 = grip._42;
+			hidden._43 = grip._43;
+
+			const auto& loadout = scene.loadout;
+			const auto optic = loadout.Has("acog") || loadout.Has("reflex") || loadout.Has("eotech") || loadout.Has("thermal");
+
+			for (std::size_t i = 0; i < moves.size() && i < scene.gunBones.size(); ++i)
+			{
+				const auto& bone = scene.gunBones[i];
+				const auto hide = (bone.starts_with("tag_acog") && !loadout.Has("acog"))
+					|| (bone.starts_with("tag_red_dot") && !loadout.Has("reflex"))
+					|| (bone.starts_with("tag_eotech") && !loadout.Has("eotech"))
+					|| (bone.starts_with("tag_thermal") && !loadout.Has("thermal"))
+					|| (bone == "tag_silencer" && !loadout.Has("silencer"))
+					|| (bone == "tag_foregrip" && !loadout.Has("grip"))
+					|| (bone == "tag_m203" && !loadout.Has("gl"))
+					|| (bone == "tag_shotgun" && !loadout.Has("shotgun"))
+					|| (bone == "tag_heartbeat" && !loadout.Has("heartbeat"))
+					|| (bone == "tag_sight_on" && optic)
+					|| (bone == "tag_sight_off" && !optic);
+
+				if (hide) moves[i] = hidden;
+			}
+			return moves;
+		};
+
+		gunMoves = hold(scene.leftHanded ? "tag_weapon_left" : "tag_weapon_right");
+		std::vector<D3DXMATRIX> secondMoves;
+		if (scene.loadout.Has("akimbo")) secondMoves = hold("tag_weapon_left");
 
 		D3DVIEWPORT9 viewport;
 		device->GetViewport(&viewport);
@@ -517,7 +786,8 @@ namespace Components
 		{
 			DrawSkinned(device, scene.body, bodyMoves, mins, maxs);
 			if (!headMoves.empty()) DrawSkinned(device, scene.head, headMoves, mins, maxs);
-			if (!gunMoves.empty()) DrawSkinned(device, scene.gun, gunMoves, mins, maxs);
+			if (!gunMoves.empty()) DrawSkinned(device, scene.gun, gunMoves, nullptr, nullptr);
+			if (!secondMoves.empty()) DrawSkinned(device, scene.gun, secondMoves, nullptr, nullptr);
 		};
 
 		D3DXMATRIX turn;
@@ -554,7 +824,7 @@ namespace Components
 			const auto tangent = std::tan(FOV * 0.5f);
 			const auto halfWidth = (maxs.y - mins.y) * 0.5f;
 			const auto halfHeight = (maxs.z - mins.z) * 0.5f;
-			CameraDistance = std::max<float>(halfHeight / tangent, halfWidth / (tangent * aspect)) * 1.08f + (maxs.x - mins.x) * 0.5f;
+			CameraDistance = std::max<float>(halfHeight / tangent, halfWidth * 1.3f / (tangent * aspect)) * 1.08f + (maxs.x - mins.x) * 0.5f;
 
 			D3DXMATRIX center;
 			D3DXMatrixTranslation(&center, -(mins.x + maxs.x) * 0.5f, -(mins.y + maxs.y) * 0.5f, -(mins.z + maxs.z) * 0.5f);
@@ -682,9 +952,63 @@ namespace Components
 		if (!WasOpen)
 		{
 			WasOpen = true;
-			LoadScene();
+			SceneKey.clear();
+			Slot = "primary";
 			OpenedAt = Game::Sys_Milliseconds();
+
+			const std::lock_guard _(SceneMutex);
+			Framed = false;
 		}
+
+		// Which weapon to show: follow the highlighted menu entry or the weapon list that is open
+		const auto focused = FocusedItem();
+		std::string menus;
+		for (auto i = 0; i < count; ++i)
+		{
+			const auto* menu = context->menuStack[i];
+			if (menu && menu->window.name) menus += std::string(menu->window.name) + " ";
+		}
+
+		const auto focusedUpper = Upper(focused);
+		const auto menusUpper = Upper(menus);
+		if (focusedUpper.find("SECONDARY") != std::string::npos || menusUpper.find("SECONDARY") != std::string::npos
+			|| menusUpper.find("PISTOL") != std::string::npos) Slot = "secondary";
+		else if (focusedUpper.find("PRIMARY") != std::string::npos || menusUpper.find("PRIMARY") != std::string::npos) Slot = "primary";
+
+		const auto* array = menusUpper.find("PRIVATE") != std::string::npos ? "privateMatchCustomClasses" : "customClasses";
+		const auto index = FindClassIndex();
+
+		auto loadout = ReadClass(array, index, Slot == "secondary" ? 1 : 0);
+		if (loadout.weapon.empty()) loadout = ReadClass("customClasses", index, Slot == "secondary" ? 1 : 0);
+		if (loadout.weapon.empty() || loadout.weapon == "none") loadout = {};
+
+		const auto key = std::format("{}|{}|{}|{}", loadout.weapon, loadout.attachments[0], loadout.attachments[1], loadout.camo);
+		if (key != SceneKey)
+		{
+			// Draw the weapon again when a different one comes out
+			if (SceneKey.substr(0, SceneKey.find('|')) != loadout.weapon) DrawnAt = Game::Sys_Milliseconds();
+			SceneKey = key;
+			LoadScene(loadout);
+		}
+
+		std::string state = std::format("menus: {}\nfocused: {}\nusing: {} class {} {} = {}\n", menus, focused, array, index, Slot, key);
+		for (const auto& variable : context->localVars.table)
+		{
+			if (!variable.name) continue;
+			if (variable.type == Game::UILOCALVAR_INT) state += std::format("var {} = {}\n", variable.name, variable.u.integer);
+			else if (variable.type == Game::UILOCALVAR_STRING) state += std::format("var {} = '{}'\n", variable.name, variable.u.string ? variable.u.string : "");
+		}
+		for (const auto* name : { "customClasses", "privateMatchCustomClasses" })
+		{
+			for (auto i = 0; i < 3; ++i)
+			{
+				const auto first = ReadClass(name, i, 0);
+				const auto second = ReadClass(name, i, 1);
+				state += std::format("{} {}: {} {} {} {} / {} {} {} {}\n", name, i, first.weapon, first.attachments[0], first.attachments[1], first.camo,
+					second.weapon, second.attachments[0], second.attachments[1], second.camo);
+			}
+		}
+		Report(state);
 
 		if (Problem.empty()) return;
 
