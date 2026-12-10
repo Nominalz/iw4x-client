@@ -85,7 +85,7 @@ namespace Components
 		loadout.weapon.clear();
 
 		const auto* data = reinterpret_cast<const std::uint8_t*>(PLAYER_DATA);
-		const auto* set = Game::DB_FindXAssetHeader(Game::XAssetType::ASSET_TYPE_STRUCTUREDDATADEF, "mp/playerdata.def").structuredDataDefSet;
+		const auto* set = Game::DB_FindXAssetHeader(Game::XAssetType::ASSET_TYPE_STRUCTURED_DATA_DEF, "mp/playerdata.def").structuredDataDefSet;
 		if (!set) return loadout;
 
 		const Game::StructuredDataDef* def = nullptr;
