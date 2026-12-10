@@ -8,6 +8,7 @@
 #include "Modules/Bots.hpp"
 #include "Modules/Branding.hpp"
 #include "Modules/Bullet.hpp"
+#include "Modules/CacPreview.hpp"
 #include "Modules/CardTitles.hpp"
 #include "Modules/Ceg.hpp"
 #include "Modules/Changelog.hpp"
@@ -123,6 +124,7 @@ namespace Components
 		Register(new Bots());
 		Register(new Branding());
 		Register(new Bullet());
+		Register(new CacPreview());
 		Register(new CardTitles());
 		Register(new Ceg());
 		Register(new Changelog());
