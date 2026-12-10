@@ -12,7 +12,6 @@ namespace Components
 		}
 
 		auto isClassMenu = false;
-		std::string names;
 
 		for (auto i = 0; i < count; ++i)
 		{
@@ -23,12 +22,18 @@ namespace Components
 			}
 
 			const std::string name = menu->window.name;
-			names.append(name).append("  ");
-
-			if (name.find("cac") != std::string::npos || name.find("class") != std::string::npos)
+			if (name.find("cac") != std::string::npos)
 			{
 				isClassMenu = true;
 			}
+		}
+
+		const auto width = static_cast<float>(Renderer::Width());
+		const auto height = static_cast<float>(Renderer::Height());
+
+		if (!isClassMenu)
+		{
+			return;
 		}
 
 		auto* font = Game::R_RegisterFont("fonts/smallFont", 0);
@@ -37,22 +42,12 @@ namespace Components
 			return;
 		}
 
-		const auto width = static_cast<float>(Renderer::Width());
-		const auto height = static_cast<float>(Renderer::Height());
 		float textColor[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
-
-		// Temporary: list the open menus so the right one can be identified
-		Game::R_AddCmdDrawText(names.data(), std::numeric_limits<int>::max(), font, 10.0f, 20.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
-
-		if (!isClassMenu)
-		{
-			return;
-		}
 
 		// Marker where the soldier will stand
 		float boxColor[4] = { 0.1f, 0.8f, 0.2f, 0.35f };
-		const auto x = width * 0.72f;
-		const auto y = height * 0.15f;
+		const auto x = width * 0.02f;
+		const auto y = height * 0.18f;
 
 		Game::CL_DrawStretchPicPhysical(x, y, width * 0.22f, height * 0.7f, 0.0f, 0.0f, 1.0f, 1.0f, boxColor, Game::sharedUiInfo->assets.whiteMaterial);
 		Game::R_AddCmdDrawText("SOLDIER HERE", std::numeric_limits<int>::max(), font, x + 10.0f, y + 25.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
