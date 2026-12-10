@@ -17,10 +17,6 @@ namespace Components
 
 	namespace
 	{
-		// The game's saved player data (found in LiveStorage_GetStat, first controller)
-		constexpr auto PLAYER_DATA = 0x1AD3694;
-		constexpr auto PLAYER_DATA_SIZE = 0x1FFCu;
-
 		struct WeaponModel
 		{
 			const char* weapon;
@@ -56,12 +52,6 @@ namespace Components
 		{
 			return std::any_of(options.begin(), options.end(), [&](const char* option) { return value == option; });
 		}
-
-		std::string Upper(std::string text)
-		{
-			std::transform(text.begin(), text.end(), text.begin(), [](const unsigned char c) { return static_cast<char>(std::toupper(c)); });
-			return text;
-		}
 	}
 
 	CacPreview::Scene CacPreview::Current;
@@ -72,141 +62,83 @@ namespace Components
 	int CacPreview::DrawnAt = 0;
 	std::string CacPreview::SceneKey;
 	std::string CacPreview::Slot = "primary";
-	std::string CacPreview::LastReport;
-	int CacPreview::Reports = 0;
 	bool CacPreview::Framed = false;
 	D3DXMATRIX CacPreview::Framing;
 	float CacPreview::CameraDistance = 0.0f;
 
-	// Reads one weapon of a custom class, using the game's own description of the player data
-	CacPreview::Loadout CacPreview::ReadClass(const char* array, const int index, const int slot)
-	{
-		Loadout loadout;
-		loadout.weapon.clear();
-
-		const auto* data = reinterpret_cast<const std::uint8_t*>(PLAYER_DATA);
-		const auto* set = Game::DB_FindXAssetHeader(Game::XAssetType::ASSET_TYPE_STRUCTURED_DATA_DEF, "mp/playerdata.def").structuredDataDefSet;
-		if (!set) return loadout;
-
-		const Game::StructuredDataDef* def = nullptr;
-		for (auto i = 0u; i < set->defCount; ++i)
-		{
-			if (set->defs[i].version == *reinterpret_cast<const int*>(data)) def = &set->defs[i];
-		}
-		if (!def) return loadout;
-
-		auto type = def->rootType;
-		auto offset = 0u;
-
-		const auto member = [&](const char* name)
-		{
-			if (type.type != Game::DATA_STRUCT) return false;
-
-			const auto& entry = def->structs[type.u.structIndex];
-			for (auto i = 0; i < entry.propertyCount; ++i)
-			{
-				if (!std::strcmp(entry.properties[i].name, name))
-				{
-					offset += entry.properties[i].offset;
-					type = entry.properties[i].type;
-					return true;
-				}
-			}
-			return false;
-		};
-
-		const auto element = [&](const int number)
-		{
-			if (type.type != Game::DATA_INDEXED_ARRAY) return false;
-
-			const auto& entry = def->indexedArrays[type.u.indexedArrayIndex];
-			if (number < 0 || number >= entry.arraySize) return false;
-
-			offset += entry.elementSize * number;
-			type = entry.elementType;
-			return true;
-		};
-
-		const auto readEnum = [&]() -> std::string
-		{
-			if (type.type != Game::DATA_ENUM || offset + 2 > PLAYER_DATA_SIZE) return {};
-
-			const auto value = *reinterpret_cast<const std::uint16_t*>(data + offset);
-			const auto& entry = def->enums[type.u.enumIndex];
-			for (auto i = 0; i < entry.entryCount; ++i)
-			{
-				if (entry.entries[i].index == value) return entry.entries[i].string;
-			}
-			return {};
-		};
-
-		if (!member(array) || !element(index) || !member("weaponSetups") || !element(slot)) return loadout;
-
-		const auto setupType = type;
-		const auto setupOffset = offset;
-		const auto rewind = [&]
-		{
-			type = setupType;
-			offset = setupOffset;
-		};
-
-		if (member("weapon")) loadout.weapon = readEnum();
-		for (auto i = 0; i < 2; ++i)
-		{
-			rewind();
-			if (member("attachment") && element(i)) loadout.attachments[i] = readEnum();
-		}
-		rewind();
-		if (member("camo")) loadout.camo = readEnum();
-
-		return loadout;
-	}
-
-	// The menus keep the number of the class being edited in one of their variables
-	int CacPreview::FindClassIndex()
+	// The Create a Class menus keep what they are showing in these variables
+	std::string CacPreview::MenuVariable(const std::string& name)
 	{
 		for (const auto& variable : Game::uiContext->localVars.table)
 		{
-			if (!variable.name || variable.type != Game::UILOCALVAR_INT) continue;
-
-			const auto name = Upper(variable.name);
-			if (name.find("CLASS") == std::string::npos) continue;
-			if (name.find("INDEX") == std::string::npos && name.find("NUM") == std::string::npos && name.find("ID") == std::string::npos) continue;
-
-			if (variable.u.integer >= 0 && variable.u.integer < 15) return variable.u.integer;
-		}
-		return 0;
-	}
-
-	std::string CacPreview::FocusedItem()
-	{
-		const auto* context = Game::uiContext;
-		const auto count = std::min<int>(context->openMenuCount, static_cast<int>(ARRAYSIZE(context->menuStack)));
-
-		for (auto i = count - 1; i >= 0; --i)
-		{
-			const auto* menu = context->menuStack[i];
-			if (!menu || !menu->items || !menu->window.name || std::string(menu->window.name).find("cac") == std::string::npos) continue;
-
-			for (auto k = 0; k < menu->itemCount; ++k)
+			if (variable.name && variable.type == Game::UILOCALVAR_STRING && name == variable.name)
 			{
-				const auto* item = menu->items[k];
-				if (!item || !(item->window.dynamicFlags[0] & 2)) continue; // has focus
-
-				return std::format("{}/{}/{}", menu->window.name, item->window.name ? item->window.name : "", item->text ? item->text : "");
+				return variable.u.string ? variable.u.string : "";
 			}
 		}
 		return {};
 	}
 
-	// Temporary: records what the menus say, so class and weapon slot detection can be checked
-	void CacPreview::Report(const std::string& state)
+	// Name of the highlighted entry of a menu
+	std::string CacPreview::FocusedItem(const Game::menuDef_t* menu)
 	{
-		if (state == LastReport || Reports >= 300) return;
-		LastReport = state;
+		if (!menu || !menu->items) return {};
 
-		std::ofstream file("cacpreview_class.txt", Reports++ ? std::ios::app : std::ios::trunc);
-		file << "=== " << Reports << " ===\n" << state;
+		for (auto i = 0; i < menu->itemCount; ++i)
+		{
+			const auto* item = menu->items[i];
+			if (item && item->window.name && (item->window.dynamicFlags[0] & 2)) return item->window.name; // has focus
+		}
+		return {};
+	}
+
+	// What the soldier should hold: the class on screen, or whatever is being browsed
+	CacPreview::Loadout CacPreview::PreviewLoadout()
+	{
+		const auto* context = Game::uiContext;
+		const auto count = std::min<int>(context->openMenuCount, static_cast<int>(ARRAYSIZE(context->menuStack)));
+
+		const auto* top = count > 0 ? context->menuStack[count - 1] : nullptr;
+		const std::string topName = top && top->window.name ? top->window.name : "";
+		const auto focused = FocusedItem(top);
+
+		// Primary or secondary: follow the highlighted entry or the list that is open
+		if (focused == "cac_primary" || topName.find("primary") != std::string::npos) Slot = "primary";
+		else if (focused == "cac_secondary" || topName.find("secondary") != std::string::npos) Slot = "secondary";
+		else if (topName == "cac_popup") Slot = "primary";
+
+		const std::string prefix = Slot == "secondary" ? "loadoutSecondary" : "loadoutPrimary";
+
+		Loadout loadout;
+		loadout.weapon = MenuVariable(prefix);
+		loadout.attachments[0] = MenuVariable(prefix + "Attachment");
+		loadout.attachments[1] = MenuVariable(prefix + "Attachment2");
+		loadout.camo = MenuVariable(prefix + "Camo");
+
+		if (focused.starts_with("cac_weapon_"))
+		{
+			// Trying out a gun from a weapon list
+			loadout = {};
+			loadout.weapon = focused.substr(std::strlen("cac_weapon_"));
+		}
+		else if (focused.starts_with("cac_camo_"))
+		{
+			loadout.camo = focused.substr(std::strlen("cac_camo_"));
+		}
+		else if (topName.find("attachment") != std::string::npos)
+		{
+			const auto hovered = MenuVariable("ui_selected_ref");
+			if (IsOneOf(hovered, { "acog", "reflex", "silencer", "grip", "gl", "akimbo", "thermal", "shotgun", "heartbeat", "fmj", "rof", "xmags", "eotech", "tactical" })
+				&& !loadout.Has(hovered))
+			{
+				// A second attachment is added next to the first; otherwise it replaces it
+				if (topName.find("2") != std::string::npos) loadout.attachments[1] = hovered;
+				else loadout.attachments[0] = hovered;
+			}
+		}
+
+		if (loadout.weapon.empty() || loadout.weapon == "none") loadout = {};
+		return loadout;
 	}
 
 	// Finds the models and animations among the loaded assets
@@ -960,27 +892,7 @@ namespace Components
 			Framed = false;
 		}
 
-		// Which weapon to show: follow the highlighted menu entry or the weapon list that is open
-		const auto focused = FocusedItem();
-		std::string menus;
-		for (auto i = 0; i < count; ++i)
-		{
-			const auto* menu = context->menuStack[i];
-			if (menu && menu->window.name) menus += std::string(menu->window.name) + " ";
-		}
-
-		const auto focusedUpper = Upper(focused);
-		const auto menusUpper = Upper(menus);
-		if (focusedUpper.find("SECONDARY") != std::string::npos || menusUpper.find("SECONDARY") != std::string::npos
-			|| menusUpper.find("PISTOL") != std::string::npos) Slot = "secondary";
-		else if (focusedUpper.find("PRIMARY") != std::string::npos || menusUpper.find("PRIMARY") != std::string::npos) Slot = "primary";
-
-		const auto* array = menusUpper.find("PRIVATE") != std::string::npos ? "privateMatchCustomClasses" : "customClasses";
-		const auto index = FindClassIndex();
-
-		auto loadout = ReadClass(array, index, Slot == "secondary" ? 1 : 0);
-		if (loadout.weapon.empty()) loadout = ReadClass("customClasses", index, Slot == "secondary" ? 1 : 0);
-		if (loadout.weapon.empty() || loadout.weapon == "none") loadout = {};
+		const auto loadout = PreviewLoadout();
 
 		const auto key = std::format("{}|{}|{}|{}", loadout.weapon, loadout.attachments[0], loadout.attachments[1], loadout.camo);
 		if (key != SceneKey)
@@ -990,25 +902,6 @@ namespace Components
 			SceneKey = key;
 			LoadScene(loadout);
 		}
-
-		std::string state = std::format("menus: {}\nfocused: {}\nusing: {} class {} {} = {}\n", menus, focused, array, index, Slot, key);
-		for (const auto& variable : context->localVars.table)
-		{
-			if (!variable.name) continue;
-			if (variable.type == Game::UILOCALVAR_INT) state += std::format("var {} = {}\n", variable.name, variable.u.integer);
-			else if (variable.type == Game::UILOCALVAR_STRING) state += std::format("var {} = '{}'\n", variable.name, variable.u.string ? variable.u.string : "");
-		}
-		for (const auto* name : { "customClasses", "privateMatchCustomClasses" })
-		{
-			for (auto i = 0; i < 3; ++i)
-			{
-				const auto first = ReadClass(name, i, 0);
-				const auto second = ReadClass(name, i, 1);
-				state += std::format("{} {}: {} {} {} {} / {} {} {} {}\n", name, i, first.weapon, first.attachments[0], first.attachments[1], first.camo,
-					second.weapon, second.attachments[0], second.attachments[1], second.camo);
-			}
-		}
-		Report(state);
 
 		if (Problem.empty()) return;
 

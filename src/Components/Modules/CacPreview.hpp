@@ -33,7 +33,7 @@ namespace Components
 
 		using Pose = std::unordered_map<std::string, BonePose>;
 
-		// One weapon of a custom class, as saved in the player data
+		// One weapon of a custom class
 		struct Loadout
 		{
 			std::string weapon = "m4";
@@ -68,18 +68,15 @@ namespace Components
 		static int DrawnAt;
 		static std::string SceneKey;
 		static std::string Slot;
-		static std::string LastReport;
-		static int Reports;
 		static bool Framed;
 		static D3DXMATRIX Framing;
 		static float CameraDistance;
 
 		static void Draw();
 		static void LoadScene(const Loadout& loadout);
-		static Loadout ReadClass(const char* array, int index, int slot);
-		static int FindClassIndex();
-		static std::string FocusedItem();
-		static void Report(const std::string& state);
+		static std::string MenuVariable(const std::string& name);
+		static std::string FocusedItem(const Game::menuDef_t* menu);
+		static Loadout PreviewLoadout();
 		static void BlendPose(Pose& pose, const Pose& over, float weight);
 
 		static void ApplyAnim(const Anim& anim, float frame, Pose& pose);
