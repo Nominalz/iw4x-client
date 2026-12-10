@@ -31,6 +31,8 @@ namespace Components
 
 		static void Draw();
 		static void PickModels();
+		static void DumpModel(std::ofstream& out, const Game::XModel* model);
+		static void DumpAnim(std::ofstream& out, const Game::XAnimParts* anim);
 		static int FindBone(const Game::XModel* model, const std::string& name);
 		static D3DXMATRIX BoneMatrix(const Game::XModel* model, int bone);
 		static bool Attach(const Game::XModel* body, const Game::XModel* child, const std::string& tag, std::vector<Part>& parts);

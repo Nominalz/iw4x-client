@@ -5,9 +5,9 @@ namespace Components
 	namespace
 	{
 		// Part of the screen the soldier stands in (fractions of the screen size)
-		constexpr auto BOX_X = 0.02f;
+		constexpr auto BOX_X = 0.0f;
 		constexpr auto BOX_Y = 0.18f;
-		constexpr auto BOX_W = 0.22f;
+		constexpr auto BOX_W = 0.28f;
 		constexpr auto BOX_H = 0.70f;
 	}
 
@@ -62,6 +62,99 @@ namespace Components
 		return true;
 	}
 
+	// Temporary: writes skeletons, mesh weights and animation data to a file so posing can be built and checked offline
+	void CacPreview::DumpModel(std::ofstream& out, const Game::XModel* model)
+	{
+		out << "model " << model->name << ' ' << static_cast<int>(model->numBones) << ' ' << static_cast<int>(model->numRootBones) << '\n';
+
+		for (auto i = 0; i < model->numBones; ++i)
+		{
+			const auto* name = Game::SL_ConvertToString(model->boneNames[i]);
+			const auto& base = model->baseMat[i];
+			out << "bone " << i << ' ' << (name ? name : "?");
+
+			const auto child = i - model->numRootBones;
+			if (child >= 0)
+			{
+				out << ' ' << i - model->parentList[child];
+				for (auto k = 0; k < 4; ++k) out << ' ' << model->quats[child * 4 + k];
+				for (auto k = 0; k < 3; ++k) out << ' ' << std::format("{}", model->trans[child * 3 + k]);
+			}
+			else
+			{
+				out << " -1 0 0 0 32767 0 0 0";
+			}
+
+			for (const auto value : base.quat) out << ' ' << std::format("{}", value);
+			for (const auto value : base.trans) out << ' ' << std::format("{}", value);
+			out << '\n';
+		}
+
+		const auto& lod = model->lodInfo[0];
+		if (!lod.modelSurfs || !lod.modelSurfs->surfs) return;
+
+		for (auto s = 0; s < lod.numsurfs; ++s)
+		{
+			const auto& surf = lod.modelSurfs->surfs[s];
+			if (!surf.verts0 || !surf.triIndices) continue;
+
+			out << "surf " << s << ' ' << static_cast<int>(surf.deformed) << ' ' << surf.vertCount << ' ' << surf.triCount << '\n';
+
+			out << "xyz";
+			for (auto i = 0; i < surf.vertCount; ++i)
+			{
+				for (const auto value : surf.verts0[i].xyz) out << ' ' << std::format("{:.3f}", value);
+			}
+
+			out << "\ntris";
+			for (auto i = 0; i < surf.triCount * 3; ++i) out << ' ' << surf.triIndices[i];
+
+			out << "\nrigid";
+			for (auto i = 0u; surf.vertList && i < surf.vertListCount; ++i)
+			{
+				out << ' ' << surf.vertList[i].boneOffset << ' ' << surf.vertList[i].vertCount;
+			}
+
+			const auto* counts = surf.vertInfo.vertCount;
+			const auto blendSize = counts[0] + counts[1] * 3 + counts[2] * 5 + counts[3] * 7;
+			out << "\nblend " << counts[0] << ' ' << counts[1] << ' ' << counts[2] << ' ' << counts[3];
+			for (auto i = 0; surf.vertInfo.vertsBlend && i < blendSize; ++i) out << ' ' << surf.vertInfo.vertsBlend[i];
+			out << '\n';
+		}
+	}
+
+	void CacPreview::DumpAnim(std::ofstream& out, const Game::XAnimParts* anim)
+	{
+		out << "anim " << anim->name << ' ' << anim->numframes << ' ' << std::format("{}", anim->framerate) << ' ' << static_cast<int>(anim->flags);
+
+		auto bones = 0;
+		out << "\ncounts";
+		for (const auto count : anim->boneCount) out << ' ' << static_cast<int>(count);
+		bones = anim->boneCount[Game::PART_TYPE_ALL];
+
+		out << "\nnames";
+		for (auto i = 0; i < bones; ++i)
+		{
+			const auto* name = Game::SL_ConvertToString(anim->names[i]);
+			out << ' ' << (name ? name : "?");
+		}
+
+		const auto write = [&out](const char* label, const auto* data, const unsigned int count)
+		{
+			out << '\n' << label;
+			for (auto i = 0u; data && i < count; ++i) out << ' ' << static_cast<int>(data[i]);
+		};
+
+		write("dataByte", reinterpret_cast<const unsigned char*>(anim->dataByte), anim->dataByteCount);
+		write("dataShort", anim->dataShort, anim->dataShortCount);
+		write("dataInt", anim->dataInt, anim->dataIntCount);
+		write("randomByte", reinterpret_cast<const unsigned char*>(anim->randomDataByte), anim->randomDataByteCount);
+		write("randomShort", anim->randomDataShort, anim->randomDataShortCount);
+		write("randomInt", anim->randomDataInt, anim->randomDataIntCount);
+		if (anim->numframes >= 256) write("indices", anim->indices._2, anim->indexCount);
+		out << '\n';
+	}
+
 	// Picks body, head and gun from what is loaded, and writes details to a file for the next step
 	void CacPreview::PickModels()
 	{
@@ -88,7 +181,7 @@ namespace Components
 		auto hasHead = false;
 		auto hasGun = false;
 
-		std::ofstream info("cacpreview_info.txt", std::ios::trunc);
+		std::ofstream info("cacpreview_pose.txt", std::ios::trunc);
 
 		if (body && body->baseMat)
 		{
@@ -106,22 +199,18 @@ namespace Components
 
 			for (const auto* model : { body, head, gun })
 			{
-				if (!model) continue;
-
-				info << "model " << model->name << '\n';
-				for (auto i = 0; i < model->numBones; ++i)
-				{
-					const auto* bone = Game::SL_ConvertToString(model->boneNames[i]);
-					info << "  " << i << ' ' << (bone ? bone : "?") << '\n';
-				}
+				if (model && model->baseMat) DumpModel(info, model);
 			}
 		}
 
 		Game::DB_EnumXAssets(Game::XAssetType::ASSET_TYPE_XANIMPARTS, [](Game::XAssetHeader header, void* data)
 		{
-			if (header.parts && header.parts->name)
+			const auto* anim = header.parts;
+			if (!anim || !anim->name) return;
+
+			for (const auto* wanted : { "pb_stand_alert", "pb_stand_alert_pistol", "pt_stand_core_pullout", "pt_stand_pullout_pose" })
 			{
-				*static_cast<std::ofstream*>(data) << "anim " << header.parts->name << '\n';
+				if (!std::strcmp(anim->name, wanted)) DumpAnim(*static_cast<std::ofstream*>(data), anim);
 			}
 		}, &info, false);
 
