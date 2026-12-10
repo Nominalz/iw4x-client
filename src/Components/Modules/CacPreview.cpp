@@ -9,276 +9,337 @@ namespace Components
 		constexpr auto BOX_Y = 0.18f;
 		constexpr auto BOX_W = 0.28f;
 		constexpr auto BOX_H = 0.70f;
+
+		// How far the soldier is turned towards the menu, and the camera's field of view (radians)
+		constexpr auto TURN = 0.6f;
+		constexpr auto FOV = 0.35f;
 	}
 
-	std::vector<CacPreview::Part> CacPreview::Parts;
-	std::mutex CacPreview::PartsMutex;
-	D3DXMATRIX CacPreview::Framing;
-	std::atomic<int> CacPreview::SurfacesDrawn{ 0 };
-	std::string CacPreview::Status;
+	CacPreview::Scene CacPreview::Current;
+	std::mutex CacPreview::SceneMutex;
+	std::string CacPreview::Problem;
 	bool CacPreview::WasOpen = false;
+	int CacPreview::OpenedAt = 0;
+	bool CacPreview::Framed = false;
+	D3DXMATRIX CacPreview::Framing;
+	float CacPreview::CameraDistance = 0.0f;
 
-	int CacPreview::FindBone(const Game::XModel* model, const std::string& name)
+	// Finds the models and animations among the loaded assets
+	void CacPreview::LoadScene()
 	{
-		for (auto i = 0; i < model->numBones; ++i)
+		using Assets = std::unordered_map<std::string, void*>;
+		Assets models, anims;
+
+		Game::DB_EnumXAssets(Game::XAssetType::ASSET_TYPE_XMODEL, [](Game::XAssetHeader header, void* data)
 		{
-			const auto* bone = Game::SL_ConvertToString(model->boneNames[i]);
-			if (bone && name == bone) return i;
+			if (header.model && header.model->name) static_cast<Assets*>(data)->emplace(header.model->name, header.model);
+		}, &models, false);
+
+		Game::DB_EnumXAssets(Game::XAssetType::ASSET_TYPE_XANIMPARTS, [](Game::XAssetHeader header, void* data)
+		{
+			if (header.parts && header.parts->name) static_cast<Assets*>(data)->emplace(header.parts->name, header.parts);
+		}, &anims, false);
+
+		const auto find = [](const Assets& assets, const std::string& name) -> void*
+		{
+			const auto entry = assets.find(name);
+			return entry == assets.end() ? nullptr : entry->second;
+		};
+
+		const auto boneNames = [](const Game::XModel* model)
+		{
+			std::vector<std::string> names;
+			for (auto i = 0; model && i < model->numBones; ++i)
+			{
+				const auto* name = Game::SL_ConvertToString(model->boneNames[i]);
+				names.emplace_back(name ? name : "");
+			}
+			return names;
+		};
+
+		const auto loadAnim = [&](const std::string& name)
+		{
+			Anim anim;
+			anim.data = static_cast<const Game::XAnimParts*>(find(anims, name));
+			for (auto i = 0; anim.data && i < anim.data->boneCount[Game::PART_TYPE_ALL]; ++i)
+			{
+				const auto* bone = Game::SL_ConvertToString(anim.data->names[i]);
+				anim.names.emplace_back(bone ? bone : "");
+			}
+			return anim;
+		};
+
+		Scene scene;
+		scene.body = static_cast<const Game::XModel*>(find(models, "mp_body_op_sniper_ghillie_forest"));
+		scene.head = static_cast<const Game::XModel*>(find(models, "head_op_sniper_ghillie_forest"));
+		scene.gun = static_cast<const Game::XModel*>(find(models, "weapon_m4"));
+		scene.bodyBones = boneNames(scene.body);
+		scene.headBones = boneNames(scene.head);
+		scene.stance = loadAnim("pb_stand_alert");
+		scene.draw = loadAnim("pt_stand_pullout_pose");
+
+		Problem.clear();
+		if (!scene.body || !scene.head || !scene.gun || !scene.stance.data || !scene.draw.data)
+		{
+			Problem = std::format("preview missing:{}{}{}{}{}", scene.body ? "" : " body", scene.head ? "" : " head",
+				scene.gun ? "" : " gun", scene.stance.data ? "" : " stance", scene.draw.data ? "" : " draw");
 		}
 
-		return -1;
+		const std::lock_guard _(SceneMutex);
+		Current = std::move(scene);
+		Framed = false;
 	}
 
-	// Where a bone sits in the model's rest pose
-	D3DXMATRIX CacPreview::BoneMatrix(const Game::XModel* model, const int bone)
+	// Reads one moment of an animation (the game's compressed XAnim format)
+	void CacPreview::ApplyAnim(const Anim& anim, const float frame, Pose& pose)
 	{
-		const auto& base = model->baseMat[bone];
-		const D3DXQUATERNION rotation(base.quat[0], base.quat[1], base.quat[2], base.quat[3]);
+		const auto* data = anim.data;
+		if (!data) return;
+
+		const auto* dataByte = reinterpret_cast<const std::uint8_t*>(data->dataByte);
+		const auto* dataShort = data->dataShort;
+		const auto* dataInt = data->dataInt;
+		const auto* randomByte = reinterpret_cast<const std::uint8_t*>(data->randomDataByte);
+		const auto* randomShort = data->randomDataShort;
+		const auto* indices = data->indices._2;
+
+		struct Keys
+		{
+			int first;
+			int second;
+			float blend;
+		};
+
+		// Reads a key frame table and returns the two keys around the requested frame
+		const auto readKeys = [&](const int size) -> Keys
+		{
+			const std::uint8_t* bytes = nullptr;
+			const std::uint16_t* shorts = nullptr;
+
+			if (data->numframes < 256)
+			{
+				bytes = dataByte;
+				dataByte += size + 1;
+			}
+			else if (size >= 64)
+			{
+				dataShort += ((size - 1) >> 8) + 2;
+				shorts = indices;
+				indices += size + 1;
+			}
+			else
+			{
+				shorts = reinterpret_cast<const std::uint16_t*>(dataShort);
+				dataShort += size + 1;
+			}
+
+			const auto at = [&](const int i) { return static_cast<float>(bytes ? bytes[i] : shorts[i]); };
+
+			if (frame >= at(size)) return { size, size, 0.0f };
+
+			auto i = 0;
+			while (at(i + 1) <= frame) ++i;
+			return { i, i + 1, std::clamp((frame - at(i)) / (at(i + 1) - at(i)), 0.0f, 1.0f) };
+		};
+
+		std::size_t bone = 0;
+		const auto setRotation = [&](const float x, const float y, const float z, const float w)
+		{
+			D3DXQUATERNION rotation(x, y, z, w);
+			D3DXQuaternionNormalize(&rotation, &rotation);
+
+			auto& target = pose[anim.names[bone++]];
+			target.rotation = rotation;
+			target.hasRotation = true;
+		};
+
+		const auto* counts = data->boneCount;
+
+		for (auto i = 0; i < counts[Game::PART_TYPE_NO_QUAT]; ++i)
+		{
+			setRotation(0.0f, 0.0f, 0.0f, 1.0f);
+		}
+
+		// Animated rotations: "half" ones only turn around Z
+		for (const auto type : { Game::PART_TYPE_HALF_QUAT, Game::PART_TYPE_FULL_QUAT })
+		{
+			const auto width = type == Game::PART_TYPE_HALF_QUAT ? 2 : 4;
+			for (auto i = 0; i < counts[type]; ++i)
+			{
+				const auto size = static_cast<std::uint16_t>(*dataShort++);
+				const auto keys = readKeys(size);
+				const auto* first = randomShort + keys.first * width;
+				const auto* second = randomShort + keys.second * width;
+				randomShort += (size + 1) * width;
+
+				auto dot = 0.0f;
+				for (auto k = 0; k < width; ++k) dot += static_cast<float>(first[k]) * static_cast<float>(second[k]);
+				const auto sign = dot < 0.0f ? -1.0f : 1.0f;
+
+				float value[4]{};
+				for (auto k = 0; k < width; ++k)
+				{
+					value[k] = first[k] + (second[k] * sign - first[k]) * keys.blend;
+				}
+
+				if (width == 2) setRotation(0.0f, 0.0f, value[0], value[1]);
+				else setRotation(value[0], value[1], value[2], value[3]);
+			}
+		}
+
+		for (auto i = 0; i < counts[Game::PART_TYPE_HALF_QUAT_NO_SIZE]; ++i)
+		{
+			setRotation(0.0f, 0.0f, dataShort[0], dataShort[1]);
+			dataShort += 2;
+		}
+
+		for (auto i = 0; i < counts[Game::PART_TYPE_FULL_QUAT_NO_SIZE]; ++i)
+		{
+			setRotation(dataShort[0], dataShort[1], dataShort[2], dataShort[3]);
+			dataShort += 4;
+		}
+
+		const auto setOffset = [&](const std::size_t index, const float x, const float y, const float z)
+		{
+			auto& target = pose[anim.names[index]];
+			target.offset = D3DXVECTOR3(x, y, z);
+			target.hasOffset = true;
+		};
+
+		const auto readFloats = [&](float* out)
+		{
+			std::memcpy(out, dataInt, sizeof(float) * 3);
+			dataInt += 3;
+		};
+
+		// Animated offsets, stored as bytes or shorts inside a bounding range
+		for (const auto type : { Game::PART_TYPE_SMALL_TRANS, Game::PART_TYPE_TRANS })
+		{
+			for (auto i = 0; i < counts[type]; ++i)
+			{
+				const auto index = *dataByte++;
+				const auto size = static_cast<std::uint16_t>(*dataShort++);
+				const auto keys = readKeys(size);
+
+				float minimum[3], range[3];
+				readFloats(minimum);
+				readFloats(range);
+
+				float value[3];
+				for (auto k = 0; k < 3; ++k)
+				{
+					const auto read = [&](const int key)
+					{
+						return type == Game::PART_TYPE_SMALL_TRANS
+							? static_cast<float>(randomByte[key * 3 + k])
+							: static_cast<float>(static_cast<std::uint16_t>(randomShort[key * 3 + k]));
+					};
+
+					value[k] = minimum[k] + range[k] * (read(keys.first) + (read(keys.second) - read(keys.first)) * keys.blend);
+				}
+
+				if (type == Game::PART_TYPE_SMALL_TRANS) randomByte += (size + 1) * 3;
+				else randomShort += (size + 1) * 3;
+
+				setOffset(index, value[0], value[1], value[2]);
+			}
+		}
+
+		for (auto i = 0; i < counts[Game::PART_TYPE_TRANS_NO_SIZE]; ++i)
+		{
+			const auto index = *dataByte++;
+			float value[3];
+			readFloats(value);
+			setOffset(index, value[0], value[1], value[2]);
+		}
+	}
+
+	D3DXMATRIX CacPreview::Transform(const float* rotation, const float* offset)
+	{
+		const D3DXQUATERNION quat(rotation[0], rotation[1], rotation[2], rotation[3]);
 
 		D3DXMATRIX matrix;
-		D3DXMatrixRotationQuaternion(&matrix, &rotation);
-		matrix._41 = base.trans[0];
-		matrix._42 = base.trans[1];
-		matrix._43 = base.trans[2];
+		D3DXMatrixRotationQuaternion(&matrix, &quat);
+		matrix._41 = offset[0];
+		matrix._42 = offset[1];
+		matrix._43 = offset[2];
 		return matrix;
 	}
 
-	// Moves the child so its first bone lands on the named bone of the body
-	bool CacPreview::Attach(const Game::XModel* body, const Game::XModel* child, const std::string& tag, std::vector<Part>& parts)
+	// Walks the skeleton from the root and returns where every bone ends up
+	std::vector<D3DXMATRIX> CacPreview::PoseBody(const Scene& scene, const Pose& pose)
 	{
-		if (!child || !child->baseMat || !child->numBones) return false;
-
-		const auto bone = FindBone(body, tag);
-		if (bone < 0) return false;
-
-		const auto childRoot = BoneMatrix(child, 0);
-		const auto target = BoneMatrix(body, bone);
-
-		Part part{ child, {} };
-		D3DXMATRIX inverse;
-		D3DXMatrixInverse(&inverse, nullptr, &childRoot);
-		D3DXMatrixMultiply(&part.attach, &inverse, &target);
-		parts.push_back(part);
-		return true;
-	}
-
-	// Temporary: writes skeletons, mesh weights and animation data to a file so posing can be built and checked offline
-	void CacPreview::DumpModel(std::ofstream& out, const Game::XModel* model)
-	{
-		out << "model " << model->name << ' ' << static_cast<int>(model->numBones) << ' ' << static_cast<int>(model->numRootBones) << '\n';
+		const auto* model = scene.body;
+		std::vector<D3DXMATRIX> bones(model->numBones);
 
 		for (auto i = 0; i < model->numBones; ++i)
 		{
-			const auto* name = Game::SL_ConvertToString(model->boneNames[i]);
-			const auto& base = model->baseMat[i];
-			out << "bone " << i << ' ' << (name ? name : "?");
+			float rotation[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			float offset[3] = { 0.0f, 0.0f, 0.0f };
 
 			const auto child = i - model->numRootBones;
 			if (child >= 0)
 			{
-				out << ' ' << i - model->parentList[child];
-				for (auto k = 0; k < 4; ++k) out << ' ' << model->quats[child * 4 + k];
-				for (auto k = 0; k < 3; ++k) out << ' ' << std::format("{}", model->trans[child * 3 + k]);
+				for (auto k = 0; k < 4; ++k) rotation[k] = model->quats[child * 4 + k] / 32767.0f;
+				for (auto k = 0; k < 3; ++k) offset[k] = model->trans[child * 3 + k];
+			}
+
+			const auto entry = pose.find(scene.bodyBones[i]);
+			if (entry != pose.end())
+			{
+				if (entry->second.hasRotation)
+				{
+					const auto& quat = entry->second.rotation;
+					rotation[0] = quat.x;
+					rotation[1] = quat.y;
+					rotation[2] = quat.z;
+					rotation[3] = quat.w;
+				}
+
+				// Animation offsets are added to the rest position
+				if (entry->second.hasOffset)
+				{
+					offset[0] += entry->second.offset.x;
+					offset[1] += entry->second.offset.y;
+					offset[2] += entry->second.offset.z;
+				}
+			}
+
+			const auto local = Transform(rotation, offset);
+			if (child >= 0)
+			{
+				const auto parent = i - model->parentList[child];
+				D3DXMatrixMultiply(&bones[i], &local, &bones[parent]);
 			}
 			else
 			{
-				out << " -1 0 0 0 32767 0 0 0";
-			}
-
-			for (const auto value : base.quat) out << ' ' << std::format("{}", value);
-			for (const auto value : base.trans) out << ' ' << std::format("{}", value);
-			out << '\n';
-		}
-
-		const auto& lod = model->lodInfo[0];
-		if (!lod.modelSurfs || !lod.modelSurfs->surfs) return;
-
-		for (auto s = 0; s < lod.numsurfs; ++s)
-		{
-			const auto& surf = lod.modelSurfs->surfs[s];
-			if (!surf.verts0 || !surf.triIndices) continue;
-
-			out << "surf " << s << ' ' << static_cast<int>(surf.deformed) << ' ' << surf.vertCount << ' ' << surf.triCount << '\n';
-
-			out << "xyz";
-			for (auto i = 0; i < surf.vertCount; ++i)
-			{
-				for (const auto value : surf.verts0[i].xyz) out << ' ' << std::format("{:.3f}", value);
-			}
-
-			out << "\ntris";
-			for (auto i = 0; i < surf.triCount * 3; ++i) out << ' ' << surf.triIndices[i];
-
-			out << "\nrigid";
-			for (auto i = 0u; surf.vertList && i < surf.vertListCount; ++i)
-			{
-				out << ' ' << surf.vertList[i].boneOffset << ' ' << surf.vertList[i].vertCount;
-			}
-
-			const auto* counts = surf.vertInfo.vertCount;
-			const auto blendSize = counts[0] + counts[1] * 3 + counts[2] * 5 + counts[3] * 7;
-			out << "\nblend " << counts[0] << ' ' << counts[1] << ' ' << counts[2] << ' ' << counts[3];
-			for (auto i = 0; surf.vertInfo.vertsBlend && i < blendSize; ++i) out << ' ' << surf.vertInfo.vertsBlend[i];
-			out << '\n';
-		}
-	}
-
-	void CacPreview::DumpAnim(std::ofstream& out, const Game::XAnimParts* anim)
-	{
-		out << "anim " << anim->name << ' ' << anim->numframes << ' ' << std::format("{}", anim->framerate) << ' ' << static_cast<int>(anim->flags);
-
-		auto bones = 0;
-		out << "\ncounts";
-		for (const auto count : anim->boneCount) out << ' ' << static_cast<int>(count);
-		bones = anim->boneCount[Game::PART_TYPE_ALL];
-
-		out << "\nnames";
-		for (auto i = 0; i < bones; ++i)
-		{
-			const auto* name = Game::SL_ConvertToString(anim->names[i]);
-			out << ' ' << (name ? name : "?");
-		}
-
-		const auto write = [&out](const char* label, const auto* data, const unsigned int count)
-		{
-			out << '\n' << label;
-			for (auto i = 0u; data && i < count; ++i) out << ' ' << static_cast<int>(data[i]);
-		};
-
-		write("dataByte", reinterpret_cast<const unsigned char*>(anim->dataByte), anim->dataByteCount);
-		write("dataShort", anim->dataShort, anim->dataShortCount);
-		write("dataInt", anim->dataInt, anim->dataIntCount);
-		write("randomByte", reinterpret_cast<const unsigned char*>(anim->randomDataByte), anim->randomDataByteCount);
-		write("randomShort", anim->randomDataShort, anim->randomDataShortCount);
-		write("randomInt", anim->randomDataInt, anim->randomDataIntCount);
-		if (anim->numframes >= 256) write("indices", anim->indices._2, anim->indexCount);
-		out << '\n';
-	}
-
-	// Picks body, head and gun from what is loaded, and writes details to a file for the next step
-	void CacPreview::PickModels()
-	{
-		std::unordered_map<std::string, const Game::XModel*> models;
-		Game::DB_EnumXAssets(Game::XAssetType::ASSET_TYPE_XMODEL, [](Game::XAssetHeader header, void* data)
-		{
-			if (header.model && header.model->name)
-			{
-				static_cast<std::unordered_map<std::string, const Game::XModel*>*>(data)->emplace(header.model->name, header.model);
-			}
-		}, &models, false);
-
-		const auto find = [&models](const std::string& name) -> const Game::XModel*
-		{
-			const auto entry = models.find(name);
-			return entry == models.end() ? nullptr : entry->second;
-		};
-
-		std::vector<Part> parts;
-		const auto* body = find("mp_body_op_sniper_ghillie_forest");
-		const auto* head = find("head_op_sniper_ghillie_forest");
-		const auto* gun = find("weapon_m4");
-
-		auto hasHead = false;
-		auto hasGun = false;
-
-		std::ofstream info("cacpreview_pose.txt", std::ios::trunc);
-
-		if (body && body->baseMat)
-		{
-			Part part{ body, {} };
-			D3DXMatrixIdentity(&part.attach);
-			parts.push_back(part);
-
-			if (head && head->numBones)
-			{
-				const auto* root = Game::SL_ConvertToString(head->boneNames[0]);
-				hasHead = root && Attach(body, head, root, parts);
-			}
-
-			hasGun = Attach(body, gun, "tag_weapon_right", parts);
-
-			for (const auto* model : { body, head, gun })
-			{
-				if (model && model->baseMat) DumpModel(info, model);
+				bones[i] = local;
 			}
 		}
 
-		Game::DB_EnumXAssets(Game::XAssetType::ASSET_TYPE_XANIMPARTS, [](Game::XAssetHeader header, void* data)
-		{
-			const auto* anim = header.parts;
-			if (!anim || !anim->name) return;
-
-			for (const auto* wanted : { "pb_stand_alert", "pb_stand_alert_pistol", "pt_stand_core_pullout", "pt_stand_pullout_pose" })
-			{
-				if (!std::strcmp(anim->name, wanted)) DumpAnim(*static_cast<std::ofstream*>(data), anim);
-			}
-		}, &info, false);
-
-		Status = std::format("body: {}, head: {}, gun: {}", body ? "ok" : "missing", hasHead ? "ok" : "missing", hasGun ? "ok" : "missing");
-
-		const std::lock_guard _(PartsMutex);
-		Parts = std::move(parts);
+		return bones;
 	}
 
-	// Frames the body from the front: the camera sits at +X with Z up
-	void CacPreview::SetCamera(IDirect3DDevice9* device)
+	// Moves every vertex with its bones and draws the result. Optionally reports the screen-facing bounds
+	int CacPreview::DrawSkinned(IDirect3DDevice9* device, const Game::XModel* model, const std::vector<D3DXMATRIX>& bones, D3DXVECTOR3* mins, D3DXVECTOR3* maxs)
 	{
-		const auto* body = Parts.front().model;
-		const auto& bounds = body->bounds;
-
-		// Leave head room above the body model
-		const auto bottom = bounds.midPoint[2] - bounds.halfSize[2];
-		const auto top = bounds.midPoint[2] + bounds.halfSize[2] + 12.0f;
-		const auto halfHeight = std::max<float>((top - bottom) * 0.5f, 1.0f);
-		const auto halfWidth = std::max<float>(std::max<float>(bounds.halfSize[0], bounds.halfSize[1]), 1.0f);
-
-		D3DVIEWPORT9 viewport;
-		device->GetViewport(&viewport);
-
-		const auto aspect = static_cast<float>(viewport.Width) / static_cast<float>(viewport.Height);
-		const auto fov = 0.35f;
-		const auto tangent = std::tan(fov * 0.5f);
-		const auto distance = std::max<float>(halfHeight / tangent, halfWidth / (tangent * aspect)) * 1.1f + halfWidth;
-
-		D3DXMATRIX center, turn, view, projection;
-		D3DXMatrixTranslation(&center, -bounds.midPoint[0], -bounds.midPoint[1], -(top + bottom) * 0.5f);
-		D3DXMatrixRotationZ(&turn, -0.4f);
-		D3DXMatrixMultiply(&Framing, &center, &turn);
-
-		const D3DXVECTOR3 eye(distance, 0.0f, 0.0f);
-		const D3DXVECTOR3 at(0.0f, 0.0f, 0.0f);
-		const D3DXVECTOR3 up(0.0f, 0.0f, 1.0f);
-		D3DXMatrixLookAtRH(&view, &eye, &at, &up);
-		D3DXMatrixPerspectiveFovRH(&projection, fov, aspect, 1.0f, distance * 4.0f);
-
-		device->SetTransform(D3DTS_VIEW, &view);
-		device->SetTransform(D3DTS_PROJECTION, &projection);
-	}
-
-	int CacPreview::DrawSurfaces(IDirect3DDevice9* device, const Part& part)
-	{
-		const auto* model = part.model;
 		const auto& lod = model->lodInfo[0];
 		if (!lod.modelSurfs || !lod.modelSurfs->surfs) return 0;
 
-		const auto* surfs = lod.modelSurfs->surfs;
-
-		D3DXMATRIX world;
-		D3DXMatrixMultiply(&world, &part.attach, &Framing);
-		device->SetTransform(D3DTS_WORLD, &world);
-
-		std::vector<Vertex> vertices;
+		static std::vector<Vertex> vertices;
 		auto drawn = 0;
 
 		for (auto s = 0; s < lod.numsurfs; ++s)
 		{
-			const auto& surf = surfs[s];
+			const auto& surf = lod.modelSurfs->surfs[s];
 			if (!surf.verts0 || !surf.triIndices || !surf.vertCount || !surf.triCount) continue;
 
 			vertices.resize(surf.vertCount);
-			for (auto i = 0; i < surf.vertCount; ++i)
+			auto next = 0;
+
+			const auto place = [&](const D3DXVECTOR3& position, const D3DXMATRIX& main)
 			{
-				const auto& source = surf.verts0[i];
+				const auto& source = surf.verts0[next];
 
 				Game::vec2_t uv;
 				Game::Vec2UnpackTexCoords(source.texCoord, &uv);
@@ -288,14 +349,76 @@ namespace Components
 
 				const D3DXVECTOR3 local(normal[0], normal[1], normal[2]);
 				D3DXVECTOR3 turned;
-				D3DXVec3TransformNormal(&turned, &local, &part.attach);
+				D3DXVec3TransformNormal(&turned, &local, &main);
 
 				// Simple fixed light from the front left, above
 				const auto facing = turned.x * 0.72f + turned.y * 0.36f + turned.z * 0.59f;
 				const auto shade = static_cast<int>(255.0f * std::clamp(0.55f + 0.45f * facing, 0.0f, 1.0f));
 
-				vertices[i] = { source.xyz[0], source.xyz[1], source.xyz[2], D3DCOLOR_XRGB(shade, shade, shade), uv[0], uv[1] };
+				vertices[next++] = { position.x, position.y, position.z, D3DCOLOR_XRGB(shade, shade, shade), uv[0], uv[1] };
+
+				if (mins && maxs)
+				{
+					D3DXVECTOR3 view;
+					D3DXVec3TransformCoord(&view, &position, &Framing);
+					D3DXVec3Minimize(mins, mins, &view);
+					D3DXVec3Maximize(maxs, maxs, &view);
+				}
+			};
+
+			// Bones are referenced by their offset in the game's matrix array (64 bytes each)
+			const auto boneAt = [&](const int offset) -> const D3DXMATRIX&
+			{
+				const auto index = static_cast<std::size_t>(offset / 64);
+				return bones[index < bones.size() ? index : 0];
+			};
+
+			if (!surf.deformed)
+			{
+				for (auto list = 0u; surf.vertList && list < surf.vertListCount; ++list)
+				{
+					const auto& matrix = boneAt(surf.vertList[list].boneOffset);
+					for (auto i = 0; i < surf.vertList[list].vertCount && next < surf.vertCount; ++i)
+					{
+						const D3DXVECTOR3 source(surf.verts0[next].xyz);
+						D3DXVECTOR3 moved;
+						D3DXVec3TransformCoord(&moved, &source, &matrix);
+						place(moved, matrix);
+					}
+				}
 			}
+			else
+			{
+				const auto* blend = surf.vertInfo.vertsBlend;
+				for (auto extra = 0; blend && extra < 4; ++extra)
+				{
+					for (auto i = 0; i < surf.vertInfo.vertCount[extra] && next < surf.vertCount; ++i)
+					{
+						const D3DXVECTOR3 source(surf.verts0[next].xyz);
+						const auto& main = boneAt(*blend++);
+
+						D3DXVECTOR3 total(0.0f, 0.0f, 0.0f);
+						auto remaining = 1.0f;
+						for (auto k = 0; k < extra; ++k)
+						{
+							const auto& matrix = boneAt(*blend++);
+							const auto weight = *blend++ / 65536.0f;
+
+							D3DXVECTOR3 moved;
+							D3DXVec3TransformCoord(&moved, &source, &matrix);
+							total += moved * weight;
+							remaining -= weight;
+						}
+
+						D3DXVECTOR3 moved;
+						D3DXVec3TransformCoord(&moved, &source, &main);
+						total += moved * remaining;
+						place(total, main);
+					}
+				}
+			}
+
+			if (next != surf.vertCount) continue;
 
 			IDirect3DBaseTexture9* texture = nullptr;
 			const auto* material = model->materialHandles ? model->materialHandles[lod.surfIndex + s] : nullptr;
@@ -325,11 +448,129 @@ namespace Components
 		return drawn;
 	}
 
+	void CacPreview::RenderSoldier(IDirect3DDevice9* device)
+	{
+		const auto& scene = Current;
+		if (!scene.body->baseMat || !scene.stance.data || !scene.draw.data) return;
+
+		const auto seconds = static_cast<float>(Game::Sys_Milliseconds() - OpenedAt) / 1000.0f;
+
+		// The standing stance loops; the weapon draw plays once over the upper body
+		Pose pose;
+		const auto stanceFrames = std::max<float>(scene.stance.data->numframes, 1.0f);
+		ApplyAnim(scene.stance, std::fmod(seconds * scene.stance.data->framerate, stanceFrames), pose);
+
+		const auto drawFrame = seconds * scene.draw.data->framerate;
+		if (drawFrame < scene.draw.data->numframes)
+		{
+			ApplyAnim(scene.draw, drawFrame, pose);
+		}
+
+		const auto posed = PoseBody(scene, pose);
+
+		// For each model: how each of its bones moves its vertices from the rest position
+		const auto follow = [&](const Game::XModel* model, const std::vector<std::string>& names)
+		{
+			std::vector<D3DXMATRIX> moves(model->numBones);
+			for (auto i = 0; i < model->numBones; ++i)
+			{
+				const auto match = std::find(scene.bodyBones.begin(), scene.bodyBones.end(), names[i]);
+				if (match != scene.bodyBones.end())
+				{
+					const auto rest = Transform(model->baseMat[i].quat, model->baseMat[i].trans);
+					D3DXMATRIX inverse;
+					D3DXMatrixInverse(&inverse, nullptr, &rest);
+					D3DXMatrixMultiply(&moves[i], &inverse, &posed[match - scene.bodyBones.begin()]);
+				}
+				else if (i >= model->numRootBones)
+				{
+					// Bones the body does not have (the face) stay with their parent
+					moves[i] = moves[i - model->parentList[i - model->numRootBones]];
+				}
+				else
+				{
+					D3DXMatrixIdentity(&moves[i]);
+				}
+			}
+			return moves;
+		};
+
+		const auto bodyMoves = follow(scene.body, scene.bodyBones);
+		std::vector<D3DXMATRIX> headMoves, gunMoves;
+		if (scene.head && scene.head->baseMat) headMoves = follow(scene.head, scene.headBones);
+
+		const auto hand = std::find(scene.bodyBones.begin(), scene.bodyBones.end(), "tag_weapon_right");
+		if (scene.gun && scene.gun->baseMat && hand != scene.bodyBones.end())
+		{
+			const auto rest = Transform(scene.gun->baseMat[0].quat, scene.gun->baseMat[0].trans);
+			D3DXMATRIX inverse, move;
+			D3DXMatrixInverse(&inverse, nullptr, &rest);
+			D3DXMatrixMultiply(&move, &inverse, &posed[hand - scene.bodyBones.begin()]);
+			gunMoves.assign(scene.gun->numBones, move);
+		}
+
+		D3DVIEWPORT9 viewport;
+		device->GetViewport(&viewport);
+		const auto aspect = static_cast<float>(viewport.Width) / static_cast<float>(viewport.Height);
+
+		const auto drawAll = [&](D3DXVECTOR3* mins, D3DXVECTOR3* maxs)
+		{
+			DrawSkinned(device, scene.body, bodyMoves, mins, maxs);
+			if (!headMoves.empty()) DrawSkinned(device, scene.head, headMoves, mins, maxs);
+			if (!gunMoves.empty()) DrawSkinned(device, scene.gun, gunMoves, mins, maxs);
+		};
+
+		D3DXMATRIX turn;
+		D3DXMatrixRotationZ(&turn, TURN);
+
+		const auto setCamera = [&](const D3DXMATRIX& world, const float distance)
+		{
+			D3DXMATRIX view, projection;
+			const D3DXVECTOR3 eye(distance, 0.0f, 0.0f);
+			const D3DXVECTOR3 at(0.0f, 0.0f, 0.0f);
+			const D3DXVECTOR3 up(0.0f, 0.0f, 1.0f);
+			D3DXMatrixLookAtRH(&view, &eye, &at, &up);
+			D3DXMatrixPerspectiveFovRH(&projection, FOV, aspect, 1.0f, distance * 4.0f);
+
+			device->SetTransform(D3DTS_WORLD, &world);
+			device->SetTransform(D3DTS_VIEW, &view);
+			device->SetTransform(D3DTS_PROJECTION, &projection);
+		};
+
+		if (!Framed)
+		{
+			// First frame after opening: measure the posed soldier (without drawing it) so it fits the box
+			D3DXVECTOR3 mins(FLT_MAX, FLT_MAX, FLT_MAX);
+			D3DXVECTOR3 maxs(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+			Framing = turn;
+			device->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+			device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+			drawAll(&mins, &maxs);
+			device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+			device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+
+			if (mins.x > maxs.x) return;
+
+			const auto tangent = std::tan(FOV * 0.5f);
+			const auto halfWidth = (maxs.y - mins.y) * 0.5f;
+			const auto halfHeight = (maxs.z - mins.z) * 0.5f;
+			CameraDistance = std::max<float>(halfHeight / tangent, halfWidth / (tangent * aspect)) * 1.08f + (maxs.x - mins.x) * 0.5f;
+
+			D3DXMATRIX center;
+			D3DXMatrixTranslation(&center, -(mins.x + maxs.x) * 0.5f, -(mins.y + maxs.y) * 0.5f, -(mins.z + maxs.z) * 0.5f);
+			D3DXMatrixMultiply(&Framing, &turn, &center);
+			Framed = true;
+		}
+
+		setCamera(Framing, CameraDistance);
+		drawAll(nullptr, nullptr);
+	}
+
 	// Runs on the graphics thread, just before the finished frame is shown
 	void CacPreview::RenderModel(IDirect3DDevice9* device)
 	{
-		const std::lock_guard _(PartsMutex);
-		if (Parts.empty()) return;
+		const std::lock_guard _(SceneMutex);
+		if (!Current.body) return;
 
 		IDirect3DSurface9* backBuffer = nullptr;
 		IDirect3DSurface9* oldTarget = nullptr;
@@ -395,14 +636,7 @@ namespace Components
 			device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 			device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
 
-			SetCamera(device);
-
-			auto drawn = 0;
-			for (const auto& part : Parts)
-			{
-				drawn += DrawSurfaces(device, part);
-			}
-			SurfacesDrawn = drawn;
+			RenderSoldier(device);
 
 			if (startedScene) device->EndScene();
 
@@ -438,8 +672,8 @@ namespace Components
 		{
 			if (WasOpen)
 			{
-				const std::lock_guard _(PartsMutex);
-				Parts.clear();
+				const std::lock_guard _(SceneMutex);
+				Current = {};
 			}
 			WasOpen = false;
 			return;
@@ -448,20 +682,17 @@ namespace Components
 		if (!WasOpen)
 		{
 			WasOpen = true;
-			PickModels();
+			LoadScene();
+			OpenedAt = Game::Sys_Milliseconds();
 		}
+
+		if (Problem.empty()) return;
 
 		auto* font = Game::R_RegisterFont("fonts/smallFont", 0);
-		if (!font)
-		{
-			return;
-		}
+		if (!font) return;
 
 		float textColor[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
-		const auto status = std::format("{} ({} parts drawn)", Status, SurfacesDrawn.load());
-
-		// Temporary debug line
-		Game::R_AddCmdDrawText(status.data(), std::numeric_limits<int>::max(), font, 10.0f, 20.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
+		Game::R_AddCmdDrawText(Problem.data(), std::numeric_limits<int>::max(), font, 10.0f, 20.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
 	}
 
 	CacPreview::CacPreview()

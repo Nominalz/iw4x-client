@@ -2,7 +2,7 @@
 
 namespace Components
 {
-	// Create a Class soldier preview (stage 2: still soldier with head and a gun)
+	// Create a Class soldier preview (stage 3: posed soldier with idle and weapon draw animations)
 	class CacPreview : public Component
 	{
 	public:
@@ -16,29 +16,52 @@ namespace Components
 			float u, v;
 		};
 
-		// A model and where it sits relative to the body
-		struct Part
+		struct Anim
 		{
-			const Game::XModel* model;
-			D3DXMATRIX attach;
+			const Game::XAnimParts* data = nullptr;
+			std::vector<std::string> names;
 		};
 
-		static std::vector<Part> Parts;
-		static std::mutex PartsMutex;
-		static std::atomic<int> SurfacesDrawn;
-		static std::string Status;
+		// What one animation says about one bone
+		struct BonePose
+		{
+			D3DXQUATERNION rotation;
+			D3DXVECTOR3 offset;
+			bool hasRotation = false;
+			bool hasOffset = false;
+		};
+
+		using Pose = std::unordered_map<std::string, BonePose>;
+
+		struct Scene
+		{
+			const Game::XModel* body = nullptr;
+			const Game::XModel* head = nullptr;
+			const Game::XModel* gun = nullptr;
+			std::vector<std::string> bodyBones;
+			std::vector<std::string> headBones;
+			Anim stance;
+			Anim draw;
+		};
+
+		static Scene Current;
+		static std::mutex SceneMutex;
+		static std::string Problem;
 		static bool WasOpen;
+		static int OpenedAt;
+		static bool Framed;
+		static D3DXMATRIX Framing;
+		static float CameraDistance;
 
 		static void Draw();
-		static void PickModels();
-		static void DumpModel(std::ofstream& out, const Game::XModel* model);
-		static void DumpAnim(std::ofstream& out, const Game::XAnimParts* anim);
-		static int FindBone(const Game::XModel* model, const std::string& name);
-		static D3DXMATRIX BoneMatrix(const Game::XModel* model, int bone);
-		static bool Attach(const Game::XModel* body, const Game::XModel* child, const std::string& tag, std::vector<Part>& parts);
+		static void LoadScene();
+
+		static void ApplyAnim(const Anim& anim, float frame, Pose& pose);
+		static std::vector<D3DXMATRIX> PoseBody(const Scene& scene, const Pose& pose);
+		static D3DXMATRIX Transform(const float* rotation, const float* offset);
+
 		static void RenderModel(IDirect3DDevice9* device);
-		static D3DXMATRIX Framing;
-		static void SetCamera(IDirect3DDevice9* device);
-		static int DrawSurfaces(IDirect3DDevice9* device, const Part& part);
+		static void RenderSoldier(IDirect3DDevice9* device);
+		static int DrawSkinned(IDirect3DDevice9* device, const Game::XModel* model, const std::vector<D3DXMATRIX>& bones, D3DXVECTOR3* mins, D3DXVECTOR3* maxs);
 	};
 }
