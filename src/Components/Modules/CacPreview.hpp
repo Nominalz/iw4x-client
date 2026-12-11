@@ -13,6 +13,7 @@ namespace Components
 		{
 			float x, y, z;
 			D3DCOLOR color;
+			D3DCOLOR highlight;
 			float u, v;
 		};
 
@@ -85,6 +86,7 @@ namespace Components
 
 		static void RenderModel(IDirect3DDevice9* device);
 		static void RenderSoldier(IDirect3DDevice9* device);
+		static void ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material);
 		static int DrawSkinned(IDirect3DDevice9* device, const Game::XModel* model, const std::vector<D3DXMATRIX>& bones, D3DXVECTOR3* mins, D3DXVECTOR3* maxs);
 	};
 }

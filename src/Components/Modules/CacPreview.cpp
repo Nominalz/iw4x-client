@@ -482,6 +482,74 @@ namespace Components
 		return bones;
 	}
 
+	// Sets up the textures and cut-out rule of one material
+	void CacPreview::ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material)
+	{
+		const Game::GfxImage* color = nullptr;
+		const Game::GfxImage* specular = nullptr;
+
+		if (material && material->textureTable)
+		{
+			for (auto t = 0; t < material->textureCount; ++t)
+			{
+				const auto& def = material->textureTable[t];
+				if (def.semantic == Game::TS_COLOR_MAP && !color) color = def.u.image;
+				if (def.semantic == Game::TS_SPECULAR_MAP && !specular) specular = def.u.image;
+			}
+		}
+
+		// Cut-out parts (ghillie strands, mesh, glass frames): take the test the material asks for
+		auto alphaTest = 0u;
+		for (auto i = 0; material && material->stateBitsTable && i < material->stateBitsCount; ++i)
+		{
+			const auto bits = material->stateBitsTable[i].loadBits[0];
+			if (!(bits & 0x800) && (bits & 0x3000)) alphaTest = bits & 0x3000;
+		}
+
+		device->SetRenderState(D3DRS_ALPHATESTENABLE, alphaTest != 0);
+		if (alphaTest)
+		{
+			device->SetRenderState(D3DRS_ALPHAFUNC, alphaTest == 0x1000 ? D3DCMP_GREATER : alphaTest == 0x2000 ? D3DCMP_LESS : D3DCMP_GREATEREQUAL);
+			device->SetRenderState(D3DRS_ALPHAREF, alphaTest == 0x1000 ? 0 : 128);
+		}
+
+		auto* base = color ? color->texture.basemap : nullptr;
+		device->SetTexture(0, base);
+		device->SetTextureStageState(0, D3DTSS_COLOROP, base ? D3DTOP_MODULATE2X : D3DTOP_SELECTARG2);
+		device->SetTextureStageState(0, D3DTSS_ALPHAARG1, base ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+
+		// The specular map decides which parts catch the light (metal, plastic)
+		auto* shine = specular && base ? specular->texture.basemap : nullptr;
+		device->SetTexture(1, shine);
+		device->SetTextureStageState(1, D3DTSS_COLOROP, shine ? D3DTOP_MULTIPLYADD : D3DTOP_DISABLE);
+
+		// Temporary: record what each material provides, in case something still looks wrong
+		static std::unordered_set<const Game::Material*> reported;
+		if (material && reported.size() < 200 && reported.insert(material).second)
+		{
+			std::ofstream file("cacpreview_textures.txt", reported.size() == 1 ? std::ios::trunc : std::ios::app);
+			file << std::format("material {} alphatest {:x}\n", material->info.name ? material->info.name : "?", alphaTest);
+
+			for (auto t = 0; material->textureTable && t < material->textureCount; ++t)
+			{
+				const auto& def = material->textureTable[t];
+				if (def.semantic == Game::TS_WATER_MAP || !def.u.image) continue;
+
+				D3DSURFACE_DESC desc{};
+				DWORD levels = 0;
+				auto* texture = def.u.image->texture.map;
+				if (texture && def.u.image->mapType == 3)
+				{
+					texture->GetLevelDesc(0, &desc);
+					levels = texture->GetLevelCount();
+				}
+
+				file << std::format("  semantic {} {} listed {}x{} loaded {}x{} levels {} format {}\n", static_cast<int>(def.semantic),
+					def.u.image->name ? def.u.image->name : "?", def.u.image->width, def.u.image->height, desc.Width, desc.Height, levels, static_cast<int>(desc.Format));
+			}
+		}
+	}
+
 	// Moves every vertex with its bones and draws the result. Optionally reports the screen-facing bounds
 	int CacPreview::DrawSkinned(IDirect3DDevice9* device, const Game::XModel* model, const std::vector<D3DXMATRIX>& bones, D3DXVECTOR3* mins, D3DXVECTOR3* maxs)
 	{
@@ -512,12 +580,18 @@ namespace Components
 				const D3DXVECTOR3 local(normal[0], normal[1], normal[2]);
 				D3DXVECTOR3 turned;
 				D3DXVec3TransformNormal(&turned, &local, &main);
+				D3DXVec3TransformNormal(&turned, &turned, &Framing); // light stays with the camera
+				D3DXVec3Normalize(&turned, &turned);
 
-				// Simple fixed light from the front left, above
-				const auto facing = turned.x * 0.72f + turned.y * 0.36f + turned.z * 0.59f;
-				const auto shade = static_cast<int>(255.0f * std::clamp(0.55f + 0.45f * facing, 0.0f, 1.0f));
+				// Light from the front left, above. The texture stage doubles it, so 128 is "unchanged"
+				const auto facing = turned.x * 0.72f + turned.y * -0.36f + turned.z * 0.59f;
+				const auto shade = static_cast<int>(127.5f * std::clamp(0.9f + 0.65f * facing, 0.5f, 1.5f));
 
-				vertices[next++] = { position.x, position.y, position.z, D3DCOLOR_XRGB(shade, shade, shade), uv[0], uv[1] };
+				// Highlight where the surface mirrors the light towards the camera
+				const auto mirror = turned.x * 0.927f + turned.y * -0.194f + turned.z * 0.318f;
+				const auto shine = static_cast<int>(255.0f * std::clamp(0.25f + std::pow(std::max<float>(mirror, 0.0f), 8.0f), 0.0f, 1.0f));
+
+				vertices[next++] = { position.x, position.y, position.z, D3DCOLOR_XRGB(shade, shade, shade), D3DCOLOR_XRGB(shine, shine, shine), uv[0], uv[1] };
 
 				if (mins && maxs)
 				{
@@ -582,23 +656,7 @@ namespace Components
 
 			if (next != surf.vertCount) continue;
 
-			IDirect3DBaseTexture9* texture = nullptr;
-			const auto* material = model->materialHandles ? model->materialHandles[lod.surfIndex + s] : nullptr;
-			if (material && material->textureTable)
-			{
-				for (auto t = 0; t < material->textureCount; ++t)
-				{
-					const auto& def = material->textureTable[t];
-					if (def.semantic == Game::TS_COLOR_MAP && def.u.image)
-					{
-						texture = def.u.image->texture.basemap;
-						break;
-					}
-				}
-			}
-
-			device->SetTexture(0, texture);
-			device->SetTextureStageState(0, D3DTSS_COLOROP, texture ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+			ApplyMaterial(device, model->materialHandles ? model->materialHandles[lod.surfIndex + s] : nullptr);
 
 			if (SUCCEEDED(device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, surf.vertCount, surf.triCount,
 				surf.triIndices, D3DFMT_INDEX16, vertices.data(), sizeof(Vertex))))
@@ -807,7 +865,7 @@ namespace Components
 
 			device->SetVertexShader(nullptr);
 			device->SetPixelShader(nullptr);
-			device->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+			device->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1);
 
 			device->SetRenderState(D3DRS_ZENABLE, TRUE);
 			device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
@@ -830,13 +888,34 @@ namespace Components
 			device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
 			device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
 			device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-			device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+			device->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
+			device->SetTextureStageState(1, D3DTSS_COLORARG0, D3DTA_CURRENT);
+			device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+			device->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_SPECULAR);
+			device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+			device->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+			device->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+			device->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+			device->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_DISABLE);
 			device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
 			device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 			device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
 			device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
 			device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 			device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+
+			for (const DWORD stage : { 0, 1 })
+			{
+				// Sharp textures at an angle
+				device->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+				device->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+				device->SetSamplerState(stage, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC);
+				device->SetSamplerState(stage, D3DSAMP_MAXANISOTROPY, 8);
+				device->SetSamplerState(stage, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+				device->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+				device->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, 0);
+				device->SetSamplerState(stage, D3DSAMP_SRGBTEXTURE, FALSE);
+			}
 
 			RenderSoldier(device);
 
