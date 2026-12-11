@@ -498,19 +498,16 @@ namespace Components
 			}
 		}
 
-		// Cut-out parts (ghillie strands, mesh, glass frames): take the test the material asks for
-		auto alphaTest = 0u;
-		for (auto i = 0; material && material->stateBitsTable && i < material->stateBitsCount; ++i)
-		{
-			const auto bits = material->stateBitsTable[i].loadBits[0];
-			if (!(bits & 0x800) && (bits & 0x3000)) alphaTest = bits & 0x3000;
-		}
+		// Cut-out parts (ghillie strands, mesh) use the game's "t0" shaders. Other materials keep
+		// other things in the texture's alpha channel, so testing it would punch holes in them
+		const std::string techset = material && material->techniqueSet && material->techniqueSet->name ? material->techniqueSet->name : "";
+		const auto alphaTest = techset.find("_t0") != std::string::npos ? 0x3000u : 0u;
 
 		device->SetRenderState(D3DRS_ALPHATESTENABLE, alphaTest != 0);
 		if (alphaTest)
 		{
-			device->SetRenderState(D3DRS_ALPHAFUNC, alphaTest == 0x1000 ? D3DCMP_GREATER : alphaTest == 0x2000 ? D3DCMP_LESS : D3DCMP_GREATEREQUAL);
-			device->SetRenderState(D3DRS_ALPHAREF, alphaTest == 0x1000 ? 0 : 128);
+			device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
+			device->SetRenderState(D3DRS_ALPHAREF, 96);
 		}
 
 		auto* base = color ? color->texture.basemap : nullptr;
@@ -528,7 +525,12 @@ namespace Components
 		if (material && reported.size() < 200 && reported.insert(material).second)
 		{
 			std::ofstream file("cacpreview_textures.txt", reported.size() == 1 ? std::ios::trunc : std::ios::app);
-			file << std::format("material {} alphatest {:x}\n", material->info.name ? material->info.name : "?", alphaTest);
+			file << std::format("material {} techset {} alphatest {:x} states", material->info.name ? material->info.name : "?", techset, alphaTest);
+			for (auto i = 0; material->stateBitsTable && i < material->stateBitsCount; ++i)
+			{
+				file << std::format(" {:08x}", material->stateBitsTable[i].loadBits[0]);
+			}
+			file << "\n";
 
 			for (auto t = 0; material->textureTable && t < material->textureCount; ++t)
 			{
@@ -585,11 +587,11 @@ namespace Components
 
 				// Light from the front left, above. The texture stage doubles it, so 128 is "unchanged"
 				const auto facing = turned.x * 0.72f + turned.y * -0.36f + turned.z * 0.59f;
-				const auto shade = static_cast<int>(127.5f * std::clamp(0.9f + 0.65f * facing, 0.5f, 1.5f));
+				const auto shade = static_cast<int>(127.5f * std::clamp(0.8f + 0.5f * facing, 0.45f, 1.25f));
 
 				// Highlight where the surface mirrors the light towards the camera
 				const auto mirror = turned.x * 0.927f + turned.y * -0.194f + turned.z * 0.318f;
-				const auto shine = static_cast<int>(255.0f * std::clamp(0.25f + std::pow(std::max<float>(mirror, 0.0f), 8.0f), 0.0f, 1.0f));
+				const auto shine = static_cast<int>(255.0f * std::clamp(0.03f + 0.35f * std::pow(std::max<float>(mirror, 0.0f), 16.0f), 0.0f, 1.0f));
 
 				vertices[next++] = { position.x, position.y, position.z, D3DCOLOR_XRGB(shade, shade, shade), D3DCOLOR_XRGB(shine, shine, shine), uv[0], uv[1] };
 
