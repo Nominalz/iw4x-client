@@ -542,6 +542,7 @@ namespace Components
 	{
 		const Game::GfxImage* color = nullptr;
 		const Game::GfxImage* specular = nullptr;
+		const Game::GfxImage* detail = nullptr;
 
 		if (material && material->textureTable)
 		{
@@ -550,6 +551,7 @@ namespace Components
 				const auto& def = material->textureTable[t];
 				if (def.semantic == Game::TS_COLOR_MAP && !color) color = def.u.image;
 				if (def.semantic == Game::TS_SPECULAR_MAP && !specular) specular = def.u.image;
+				if (def.semantic == Game::TS_DETAIL_MAP && !detail) detail = def.u.image;
 			}
 		}
 
@@ -573,13 +575,72 @@ namespace Components
 
 		auto* base = color ? color->texture.basemap : nullptr;
 		device->SetTexture(0, base);
-		device->SetTextureStageState(0, D3DTSS_COLOROP, base ? D3DTOP_MODULATE2X : D3DTOP_SELECTARG2);
-		device->SetTextureStageState(0, D3DTSS_ALPHAARG1, base ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+		device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+		device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+
+		// Camouflage is a separate pattern, laid over the parts of the gun the colour map's
+		// alpha channel marks as painted. The small "detail_" grain textures are left out
+		const std::string detailName = detail && detail->name ? detail->name : "";
+		auto* camo = base && detailName.starts_with("weapon_camo") ? detail->texture.basemap : nullptr;
+		auto next = 1u;
+
+		if (camo)
+		{
+			device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+			device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+			device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+
+			device->SetTexture(1, camo);
+			device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_BLENDCURRENTALPHA);
+			device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+			device->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_CURRENT);
+			device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+			device->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+
+			// Repeat the pattern as often as the material asks
+			auto tiling = 1.0f;
+			for (auto i = 0; material->constantTable && i < material->constantCount; ++i)
+			{
+				const auto& entry = material->constantTable[i];
+				const std::string name(entry.name, strnlen(entry.name, sizeof(entry.name)));
+				if ((name.starts_with("detail") || name.starts_with("camo")) && entry.literal[0] > 0.0f)
+				{
+					tiling = std::clamp(entry.literal[0], 0.1f, 64.0f);
+				}
+			}
+
+			D3DXMATRIX repeat;
+			D3DXMatrixScaling(&repeat, tiling, tiling, 1.0f);
+			device->SetTransform(D3DTS_TEXTURE1, &repeat);
+			device->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+
+			// Light the result
+			device->SetTexture(2, nullptr);
+			device->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+			device->SetTextureStageState(2, D3DTSS_COLORARG1, D3DTA_CURRENT);
+			device->SetTextureStageState(2, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+			device->SetTextureStageState(2, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+			device->SetTextureStageState(2, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+			next = 3;
+		}
+		else
+		{
+			device->SetTextureStageState(0, D3DTSS_COLOROP, base ? D3DTOP_MODULATE2X : D3DTOP_SELECTARG2);
+			device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+			device->SetTextureStageState(0, D3DTSS_ALPHAARG1, base ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+		}
 
 		// The specular map decides which parts catch the light (metal, plastic)
 		auto* shine = specular && base ? specular->texture.basemap : nullptr;
-		device->SetTexture(1, shine);
-		device->SetTextureStageState(1, D3DTSS_COLOROP, shine ? D3DTOP_MULTIPLYADD : D3DTOP_DISABLE);
+		device->SetTexture(next, shine);
+		device->SetTextureStageState(next, D3DTSS_COLOROP, shine ? D3DTOP_MULTIPLYADD : D3DTOP_DISABLE);
+		device->SetTextureStageState(next, D3DTSS_COLORARG0, D3DTA_CURRENT);
+		device->SetTextureStageState(next, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+		device->SetTextureStageState(next, D3DTSS_COLORARG2, D3DTA_SPECULAR);
+		device->SetTextureStageState(next, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+		device->SetTextureStageState(next, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+		device->SetTextureStageState(next, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+		if (shine) device->SetTextureStageState(next + 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
 
 		// Temporary: record what each material provides, in case something still looks wrong
 		static std::unordered_set<const Game::Material*> reported;
@@ -955,21 +1016,8 @@ namespace Components
 			device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
 			device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
 
-			device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-			device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-			device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-			device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
-			device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
 			device->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
-			device->SetTextureStageState(1, D3DTSS_COLORARG0, D3DTA_CURRENT);
-			device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-			device->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_SPECULAR);
-			device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
-			device->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
-			device->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-			device->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_DISABLE);
+			device->SetTextureStageState(4, D3DTSS_COLOROP, D3DTOP_DISABLE);
 			device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
 			device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
 			device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
@@ -977,7 +1025,7 @@ namespace Components
 			device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 			device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
 
-			for (const DWORD stage : { 0, 1 })
+			for (const DWORD stage : { 0, 1, 2, 3 })
 			{
 				// Sharp textures at an angle
 				device->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
@@ -988,6 +1036,8 @@ namespace Components
 				device->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 				device->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, 0);
 				device->SetSamplerState(stage, D3DSAMP_SRGBTEXTURE, FALSE);
+				device->SetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, 0);
+				device->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
 			}
 
 			RenderSoldier(device);
