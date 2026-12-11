@@ -60,6 +60,7 @@ namespace Components
 	bool CacPreview::WasOpen = false;
 	int CacPreview::OpenedAt = 0;
 	int CacPreview::DrawnAt = 0;
+	bool CacPreview::GlassPass = false;
 	std::string CacPreview::SceneKey;
 	std::string CacPreview::Slot = "primary";
 	bool CacPreview::Framed = false;
@@ -482,6 +483,60 @@ namespace Components
 		return bones;
 	}
 
+	// See-through materials (shield window, sight lenses) use the game's "b0"/blend shaders
+	bool CacPreview::IsGlass(const Game::Material* material)
+	{
+		if (!material || !material->techniqueSet || !material->techniqueSet->name) return false;
+
+		const std::string name = material->techniqueSet->name;
+		return name.find("_b0") != std::string::npos || name.find("blend") != std::string::npos;
+	}
+
+	// Temporary: writes out how the game's own shader mixes a gun's paint or camo layer
+	void CacPreview::DumpPaintShader(const Game::Material* material)
+	{
+		static bool done = false;
+		if (done || !material || !material->techniqueSet || !material->techniqueSet->name) return;
+		if (std::string(material->techniqueSet->name).find("c0d0") == std::string::npos) return;
+		done = true;
+
+		std::ofstream file("cacpreview_shader.txt", std::ios::trunc);
+		file << std::format("material {} techset {}\n", material->info.name, material->techniqueSet->name);
+
+		for (auto i = 0; material->constantTable && i < material->constantCount; ++i)
+		{
+			const auto& entry = material->constantTable[i];
+			file << std::format("constant {} = {} {} {} {}\n", std::string(entry.name, strnlen(entry.name, sizeof(entry.name))),
+				entry.literal[0], entry.literal[1], entry.literal[2], entry.literal[3]);
+		}
+
+		const auto* set = material->techniqueSet->remappedTechniqueSet ? material->techniqueSet->remappedTechniqueSet : material->techniqueSet;
+		std::unordered_set<IDirect3DPixelShader9*> seen;
+
+		for (auto i = 0; i < static_cast<int>(ARRAYSIZE(set->techniques)); ++i)
+		{
+			const auto* technique = set->techniques[i];
+			if (!technique || !technique->passCount) continue;
+
+			const auto* shader = technique->passArray[0].pixelShader;
+			if (!shader || !shader->prog.ps || !seen.insert(shader->prog.ps).second) continue;
+
+			UINT size = 0;
+			if (FAILED(shader->prog.ps->GetFunction(nullptr, &size)) || !size) continue;
+
+			std::vector<DWORD> code((size + 3) / 4);
+			if (FAILED(shader->prog.ps->GetFunction(code.data(), &size))) continue;
+
+			ID3DXBuffer* text = nullptr;
+			if (SUCCEEDED(D3DXDisassembleShader(code.data(), FALSE, nullptr, &text)) && text)
+			{
+				file << std::format("\n--- technique {} {}\n", i, shader->name ? shader->name : "?");
+				file << static_cast<const char*>(text->GetBufferPointer());
+				text->Release();
+			}
+		}
+	}
+
 	// Sets up the textures and cut-out rule of one material
 	void CacPreview::ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material)
 	{
@@ -502,6 +557,12 @@ namespace Components
 		// other things in the texture's alpha channel, so testing it would punch holes in them
 		const std::string techset = material && material->techniqueSet && material->techniqueSet->name ? material->techniqueSet->name : "";
 		const auto alphaTest = techset.find("_t0") != std::string::npos ? 0x3000u : 0u;
+
+		const auto glass = IsGlass(material);
+		device->SetRenderState(D3DRS_ALPHABLENDENABLE, glass);
+		device->SetRenderState(D3DRS_ZWRITEENABLE, !glass);
+
+		DumpPaintShader(material);
 
 		device->SetRenderState(D3DRS_ALPHATESTENABLE, alphaTest != 0);
 		if (alphaTest)
@@ -565,6 +626,9 @@ namespace Components
 		{
 			const auto& surf = lod.modelSurfs->surfs[s];
 			if (!surf.verts0 || !surf.triIndices || !surf.vertCount || !surf.triCount) continue;
+
+			// See-through surfaces are drawn after everything solid
+			if (!mins && IsGlass(model->materialHandles ? model->materialHandles[lod.surfIndex + s] : nullptr) != GlassPass) continue;
 
 			vertices.resize(surf.vertCount);
 			auto next = 0;
@@ -825,6 +889,9 @@ namespace Components
 		}
 
 		setCamera(Framing, CameraDistance);
+		GlassPass = false;
+		drawAll(nullptr, nullptr);
+		GlassPass = true;
 		drawAll(nullptr, nullptr);
 	}
 
@@ -876,6 +943,10 @@ namespace Components
 			device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
 			device->SetRenderState(D3DRS_LIGHTING, FALSE);
 			device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+			device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+			device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+			device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
 			device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 			device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 			device->SetRenderState(D3DRS_STENCILENABLE, FALSE);

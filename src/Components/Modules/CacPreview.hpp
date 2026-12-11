@@ -86,6 +86,9 @@ namespace Components
 
 		static void RenderModel(IDirect3DDevice9* device);
 		static void RenderSoldier(IDirect3DDevice9* device);
+		static bool GlassPass;
+		static bool IsGlass(const Game::Material* material);
+		static void DumpPaintShader(const Game::Material* material);
 		static void ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material);
 		static int DrawSkinned(IDirect3DDevice9* device, const Game::XModel* model, const std::vector<D3DXMATRIX>& bones, D3DXVECTOR3* mins, D3DXVECTOR3* maxs);
 	};
