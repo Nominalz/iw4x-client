@@ -12,8 +12,7 @@ namespace Components
 		struct Vertex
 		{
 			float x, y, z;
-			D3DCOLOR color;
-			D3DCOLOR highlight;
+			D3DCOLOR color; // light in the colour, reflected highlight in the alpha
 			float u, v;
 		};
 
@@ -87,9 +86,12 @@ namespace Components
 		static void RenderModel(IDirect3DDevice9* device);
 		static void RenderSoldier(IDirect3DDevice9* device);
 		static bool GlassPass;
+		static IDirect3DPixelShader9* Shader;
+		static IDirect3DDevice9* ShaderDevice;
+
 		static bool IsGlass(const Game::Material* material);
-		static void DumpPaintShader(const Game::Material* material);
-		static void ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material);
+		static void BuildShader(IDirect3DDevice9* device);
+		static bool ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material);
 		static int DrawSkinned(IDirect3DDevice9* device, const Game::XModel* model, const std::vector<D3DXMATRIX>& bones, D3DXVECTOR3* mins, D3DXVECTOR3* maxs);
 	};
 }

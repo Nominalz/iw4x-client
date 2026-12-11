@@ -61,6 +61,8 @@ namespace Components
 	int CacPreview::OpenedAt = 0;
 	int CacPreview::DrawnAt = 0;
 	bool CacPreview::GlassPass = false;
+	IDirect3DPixelShader9* CacPreview::Shader = nullptr;
+	IDirect3DDevice9* CacPreview::ShaderDevice = nullptr;
 	std::string CacPreview::SceneKey;
 	std::string CacPreview::Slot = "primary";
 	bool CacPreview::Framed = false;
@@ -492,53 +494,51 @@ namespace Components
 		return name.find("_b0") != std::string::npos || name.find("blend") != std::string::npos;
 	}
 
-	// Temporary: writes out how the game's own shader mixes a gun's paint or camo layer
-	void CacPreview::DumpPaintShader(const Game::Material* material)
+	// Colours a surface the way the game's own weapon shader does:
+	//   colour + (camouflage - 0.5) * the colour map's alpha, then the light, then the shine
+	void CacPreview::BuildShader(IDirect3DDevice9* device)
 	{
-		static bool done = false;
-		if (done || !material || !material->techniqueSet || !material->techniqueSet->name) return;
-		if (std::string(material->techniqueSet->name).find("c0d0") == std::string::npos) return;
-		done = true;
+		if (Shader && ShaderDevice == device) return;
 
-		std::ofstream file("cacpreview_shader.txt", std::ios::trunc);
-		file << std::format("material {} techset {}\n", material->info.name, material->techniqueSet->name);
+		if (Shader) Shader->Release();
+		Shader = nullptr;
+		ShaderDevice = device;
 
-		for (auto i = 0; material->constantTable && i < material->constantCount; ++i)
+		static const char* source =
+			"ps_2_0\n"
+			"dcl_2d s0\n"            // colour map
+			"dcl_2d s1\n"            // camouflage
+			"dcl_2d s2\n"            // specular map
+			"dcl v0\n"               // light, with the reflected highlight in the alpha
+			"dcl t0\n"
+			"texld r0, t0, s0\n"
+			"mul r1.xy, t0, c0\n"    // the camouflage repeats at its own rate
+			"texld r1, r1, s1\n"
+			"add r1.xyz, r1, -c1.x\n"
+			"mul r1.xyz, r1, r0.w\n" // only where the colour map says the gun is painted
+			"mul r1.xyz, r1, c0.z\n"
+			"add r0.xyz, r0, r1\n"
+			"mul r0.xyz, r0, v0\n"
+			"mul r0.xyz, r0, c1.y\n"
+			"texld r2, t0, s2\n"
+			"mul r2.xyz, r2, v0.w\n"
+			"mul r2.xyz, r2, c0.w\n"
+			"add r0.xyz, r0, r2\n"
+			"mov oC0, r0\n";
+
+		ID3DXBuffer* code = nullptr;
+		ID3DXBuffer* errors = nullptr;
+		if (SUCCEEDED(D3DXAssembleShader(source, static_cast<UINT>(std::strlen(source)), nullptr, nullptr, 0, &code, &errors)) && code)
 		{
-			const auto& entry = material->constantTable[i];
-			file << std::format("constant {} = {} {} {} {}\n", std::string(entry.name, strnlen(entry.name, sizeof(entry.name))),
-				entry.literal[0], entry.literal[1], entry.literal[2], entry.literal[3]);
+			device->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &Shader);
 		}
 
-		const auto* set = material->techniqueSet->remappedTechniqueSet ? material->techniqueSet->remappedTechniqueSet : material->techniqueSet;
-		std::unordered_set<IDirect3DPixelShader9*> seen;
-
-		for (auto i = 0; i < static_cast<int>(ARRAYSIZE(set->techniques)); ++i)
-		{
-			const auto* technique = set->techniques[i];
-			if (!technique || !technique->passCount) continue;
-
-			const auto* shader = technique->passArray[0].pixelShader;
-			if (!shader || !shader->prog.ps || !seen.insert(shader->prog.ps).second) continue;
-
-			UINT size = 0;
-			if (FAILED(shader->prog.ps->GetFunction(nullptr, &size)) || !size) continue;
-
-			std::vector<DWORD> code((size + 3) / 4);
-			if (FAILED(shader->prog.ps->GetFunction(code.data(), &size))) continue;
-
-			ID3DXBuffer* text = nullptr;
-			if (SUCCEEDED(D3DXDisassembleShader(code.data(), FALSE, nullptr, &text)) && text)
-			{
-				file << std::format("\n--- technique {} {}\n", i, shader->name ? shader->name : "?");
-				file << static_cast<const char*>(text->GetBufferPointer());
-				text->Release();
-			}
-		}
+		if (code) code->Release();
+		if (errors) errors->Release();
 	}
 
 	// Sets up the textures and cut-out rule of one material
-	void CacPreview::ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material)
+	bool CacPreview::ApplyMaterial(IDirect3DDevice9* device, const Game::Material* material)
 	{
 		const Game::GfxImage* color = nullptr;
 		const Game::GfxImage* specular = nullptr;
@@ -564,8 +564,6 @@ namespace Components
 		device->SetRenderState(D3DRS_ALPHABLENDENABLE, glass);
 		device->SetRenderState(D3DRS_ZWRITEENABLE, !glass);
 
-		DumpPaintShader(material);
-
 		device->SetRenderState(D3DRS_ALPHATESTENABLE, alphaTest != 0);
 		if (alphaTest)
 		{
@@ -574,104 +572,32 @@ namespace Components
 		}
 
 		auto* base = color ? color->texture.basemap : nullptr;
-		device->SetTexture(0, base);
-		device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-		device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+		if (!base) return false;
 
 		// Camouflage is a separate pattern, laid over the parts of the gun the colour map's
 		// alpha channel marks as painted. The small "detail_" grain textures are left out
 		const std::string detailName = detail && detail->name ? detail->name : "";
-		auto* camo = base && detailName.starts_with("weapon_camo") ? detail->texture.basemap : nullptr;
-		auto next = 1u;
+		auto* camo = detailName.starts_with("weapon_camo") ? detail->texture.basemap : nullptr;
+		auto* shine = specular ? specular->texture.basemap : nullptr;
 
-		if (camo)
+		// How often the pattern repeats, as the material asks
+		auto tiling = 1.0f;
+		for (auto i = 0; material->constantTable && i < material->constantCount; ++i)
 		{
-			device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-
-			device->SetTexture(1, camo);
-			device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_BLENDCURRENTALPHA);
-			device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-			device->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_CURRENT);
-			device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-
-			// Repeat the pattern as often as the material asks
-			auto tiling = 1.0f;
-			for (auto i = 0; material->constantTable && i < material->constantCount; ++i)
-			{
-				const auto& entry = material->constantTable[i];
-				const std::string name(entry.name, strnlen(entry.name, sizeof(entry.name)));
-				if ((name.starts_with("detail") || name.starts_with("camo")) && entry.literal[0] > 0.0f)
-				{
-					tiling = std::clamp(entry.literal[0], 0.1f, 64.0f);
-				}
-			}
-
-			D3DXMATRIX repeat;
-			D3DXMatrixScaling(&repeat, tiling, tiling, 1.0f);
-			device->SetTransform(D3DTS_TEXTURE1, &repeat);
-			device->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
-
-			// Light the result
-			device->SetTexture(2, nullptr);
-			device->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
-			device->SetTextureStageState(2, D3DTSS_COLORARG1, D3DTA_CURRENT);
-			device->SetTextureStageState(2, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-			device->SetTextureStageState(2, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(2, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
-			next = 3;
-		}
-		else
-		{
-			device->SetTextureStageState(0, D3DTSS_COLOROP, base ? D3DTOP_MODULATE2X : D3DTOP_SELECTARG2);
-			device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-			device->SetTextureStageState(0, D3DTSS_ALPHAARG1, base ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+			const auto& entry = material->constantTable[i];
+			const std::string name(entry.name, strnlen(entry.name, sizeof(entry.name)));
+			if (name.starts_with("detail") && entry.literal[0] > 0.0f) tiling = std::clamp(entry.literal[0], 0.1f, 64.0f);
 		}
 
-		// The specular map decides which parts catch the light (metal, plastic)
-		auto* shine = specular && base ? specular->texture.basemap : nullptr;
-		device->SetTexture(next, shine);
-		device->SetTextureStageState(next, D3DTSS_COLOROP, shine ? D3DTOP_MULTIPLYADD : D3DTOP_DISABLE);
-		device->SetTextureStageState(next, D3DTSS_COLORARG0, D3DTA_CURRENT);
-		device->SetTextureStageState(next, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-		device->SetTextureStageState(next, D3DTSS_COLORARG2, D3DTA_SPECULAR);
-		device->SetTextureStageState(next, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-		device->SetTextureStageState(next, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
-		device->SetTextureStageState(next, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-		if (shine) device->SetTextureStageState(next + 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+		device->SetTexture(0, base);
+		device->SetTexture(1, camo ? camo : base);
+		device->SetTexture(2, shine ? shine : base);
 
-		// Temporary: record what each material provides, in case something still looks wrong
-		static std::unordered_set<const Game::Material*> reported;
-		if (material && reported.size() < 200 && reported.insert(material).second)
-		{
-			std::ofstream file("cacpreview_textures.txt", reported.size() == 1 ? std::ios::trunc : std::ios::app);
-			file << std::format("material {} techset {} alphatest {:x} states", material->info.name ? material->info.name : "?", techset, alphaTest);
-			for (auto i = 0; material->stateBitsTable && i < material->stateBitsCount; ++i)
-			{
-				file << std::format(" {:08x}", material->stateBitsTable[i].loadBits[0]);
-			}
-			file << "\n";
-
-			for (auto t = 0; material->textureTable && t < material->textureCount; ++t)
-			{
-				const auto& def = material->textureTable[t];
-				if (def.semantic == Game::TS_WATER_MAP || !def.u.image) continue;
-
-				D3DSURFACE_DESC desc{};
-				DWORD levels = 0;
-				auto* texture = def.u.image->texture.map;
-				if (texture && def.u.image->mapType == 3)
-				{
-					texture->GetLevelDesc(0, &desc);
-					levels = texture->GetLevelCount();
-				}
-
-				file << std::format("  semantic {} {} listed {}x{} loaded {}x{} levels {} format {}\n", static_cast<int>(def.semantic),
-					def.u.image->name ? def.u.image->name : "?", def.u.image->width, def.u.image->height, desc.Width, desc.Height, levels, static_cast<int>(desc.Format));
-			}
-		}
+		const float layers[4] = { tiling, tiling, camo ? 1.0f : 0.0f, shine ? 1.0f : 0.0f };
+		const float levels[4] = { 0.5f, 1.5f, 0.0f, 0.0f };
+		device->SetPixelShaderConstantF(0, layers, 1);
+		device->SetPixelShaderConstantF(1, levels, 1);
+		return true;
 	}
 
 	// Moves every vertex with its bones and draws the result. Optionally reports the screen-facing bounds
@@ -711,14 +637,15 @@ namespace Components
 				D3DXVec3Normalize(&turned, &turned);
 
 				// Light from the front left, above. The texture stage doubles it, so 128 is "unchanged"
+				// Light from the front left, above (the shader scales this back up)
 				const auto facing = turned.x * 0.72f + turned.y * -0.36f + turned.z * 0.59f;
-				const auto shade = static_cast<int>(127.5f * std::clamp(0.8f + 0.5f * facing, 0.45f, 1.25f));
+				const auto shade = static_cast<int>(170.0f * std::clamp(0.8f + 0.5f * facing, 0.45f, 1.5f));
 
 				// Highlight where the surface mirrors the light towards the camera
 				const auto mirror = turned.x * 0.927f + turned.y * -0.194f + turned.z * 0.318f;
-				const auto shine = static_cast<int>(255.0f * std::clamp(0.03f + 0.35f * std::pow(std::max<float>(mirror, 0.0f), 16.0f), 0.0f, 1.0f));
+				const auto shine = static_cast<int>(255.0f * std::clamp(0.05f + 0.5f * std::pow(std::max<float>(mirror, 0.0f), 16.0f), 0.0f, 1.0f));
 
-				vertices[next++] = { position.x, position.y, position.z, D3DCOLOR_XRGB(shade, shade, shade), D3DCOLOR_XRGB(shine, shine, shine), uv[0], uv[1] };
+				vertices[next++] = { position.x, position.y, position.z, D3DCOLOR_ARGB(shine, shade, shade, shade), uv[0], uv[1] };
 
 				if (mins && maxs)
 				{
@@ -783,7 +710,7 @@ namespace Components
 
 			if (next != surf.vertCount) continue;
 
-			ApplyMaterial(device, model->materialHandles ? model->materialHandles[lod.surfIndex + s] : nullptr);
+			if (!ApplyMaterial(device, model->materialHandles ? model->materialHandles[lod.surfIndex + s] : nullptr)) continue;
 
 			if (SUCCEEDED(device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, surf.vertCount, surf.triCount,
 				surf.triIndices, D3DFMT_INDEX16, vertices.data(), sizeof(Vertex))))
@@ -994,8 +921,9 @@ namespace Components
 			device->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
 
 			device->SetVertexShader(nullptr);
-			device->SetPixelShader(nullptr);
-			device->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1);
+			BuildShader(device);
+			device->SetPixelShader(Shader);
+			device->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 
 			device->SetRenderState(D3DRS_ZENABLE, TRUE);
 			device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
@@ -1016,16 +944,7 @@ namespace Components
 			device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
 			device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
 
-			device->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
-			device->SetTextureStageState(4, D3DTSS_COLOROP, D3DTOP_DISABLE);
-			device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
-			device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
-			device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-			device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-			device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-			device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-
-			for (const DWORD stage : { 0, 1, 2, 3 })
+			for (const DWORD stage : { 0, 1, 2 })
 			{
 				// Sharp textures at an angle
 				device->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
@@ -1036,8 +955,6 @@ namespace Components
 				device->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 				device->SetSamplerState(stage, D3DSAMP_MIPMAPLODBIAS, 0);
 				device->SetSamplerState(stage, D3DSAMP_SRGBTEXTURE, FALSE);
-				device->SetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, 0);
-				device->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
 			}
 
 			RenderSoldier(device);
