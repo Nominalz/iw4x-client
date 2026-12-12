@@ -7,8 +7,7 @@ namespace Components
 		// Part of the screen the soldier stands in (fractions of the screen size)
 		constexpr auto BOX_X = 0.0f;
 		constexpr auto BOX_Y = 0.18f;
-		constexpr auto BOX_W_MIN = 0.14f;
-		constexpr auto BOX_W_MAX = 0.34f;
+		constexpr auto BOX_W = 0.31f;
 		constexpr auto BOX_H = 0.70f;
 
 		// How far the soldier is turned towards the menu, and the camera's field of view (radians)
@@ -67,8 +66,6 @@ namespace Components
 	std::string CacPreview::SceneKey;
 	std::string CacPreview::Slot = "primary";
 	bool CacPreview::Framed = false;
-	float CacPreview::BoxWidth = 0.0f;
-	float CacPreview::Opacity = 1.0f;
 	D3DXMATRIX CacPreview::Framing;
 	float CacPreview::CameraDistance = 0.0f;
 
@@ -96,59 +93,6 @@ namespace Components
 			if (item && item->window.name && (item->window.dynamicFlags[0] & 2)) return item->window.name; // has focus
 		}
 		return {};
-	}
-
-	// Keeps the soldier clear of the menu text: finds how far left the writing reaches
-	void CacPreview::MeasureRoom()
-	{
-		const auto* context = Game::uiContext;
-		const auto count = std::min<int>(context->openMenuCount, static_cast<int>(ARRAYSIZE(context->menuStack)));
-
-		auto* placement = Game::ScrPlace_GetActivePlacement(0);
-		if (!placement || placement->realViewportSize[0] <= 0.0f || placement->realViewportSize[1] <= 0.0f) return;
-
-		const auto screenWidth = placement->realViewportSize[0];
-		const auto screenHeight = placement->realViewportSize[1];
-
-		auto limit = BOX_W_MAX + 0.01f;
-
-		for (auto i = 0; i < count; ++i)
-		{
-			const auto* menu = context->menuStack[i];
-			if (!menu || !menu->items || !menu->window.name || std::string(menu->window.name).find("cac") == std::string::npos) continue;
-
-			for (auto k = 0; k < menu->itemCount; ++k)
-			{
-				const auto* item = menu->items[k];
-				if (!item || !item->text || !*item->text) continue;
-
-				auto x = item->window.rect.x;
-				auto y = item->window.rect.y;
-				auto w = item->window.rect.w;
-				auto h = item->window.rect.h;
-				Game::ScrPlace_ApplyRect(placement, &x, &y, &w, &h, item->window.rect.horzAlign, item->window.rect.vertAlign);
-				if (w <= 0.0f || h <= 0.0f) continue;
-
-				// Only writing beside the soldier is in the way
-				const auto top = y / screenHeight;
-				const auto bottom = (y + h) / screenHeight;
-				if (bottom < BOX_Y || top > BOX_Y + BOX_H) continue;
-
-				limit = std::min(limit, x / screenWidth);
-			}
-		}
-
-		const auto room = std::clamp(limit - 0.01f, BOX_W_MIN, BOX_W_MAX);
-
-		const std::lock_guard _(SceneMutex);
-		if (std::abs(room - BoxWidth) > 0.005f)
-		{
-			BoxWidth = room;
-			Framed = false;
-		}
-
-		// A list opened over him: show him through it rather than hiding what it says
-		Opacity = limit < BOX_W_MIN ? 0.4f : 1.0f;
 	}
 
 	// What the soldier should hold: the class on screen, or whatever is being browsed
@@ -580,7 +524,6 @@ namespace Components
 			"mul r2.xyz, r2, v0.w\n"
 			"mul r2.xyz, r2, c0.w\n"
 			"add r0.xyz, r0, r2\n"
-			"mul r0.w, r0.w, c1.z\n"
 			"mov oC0, r0\n";
 
 		ID3DXBuffer* code = nullptr;
@@ -618,14 +561,14 @@ namespace Components
 		const auto alphaTest = techset.find("_t0") != std::string::npos ? 0x3000u : 0u;
 
 		const auto glass = IsGlass(material);
-		device->SetRenderState(D3DRS_ALPHABLENDENABLE, glass || Opacity < 1.0f);
+		device->SetRenderState(D3DRS_ALPHABLENDENABLE, glass);
 		device->SetRenderState(D3DRS_ZWRITEENABLE, !glass);
 
 		device->SetRenderState(D3DRS_ALPHATESTENABLE, alphaTest != 0);
 		if (alphaTest)
 		{
 			device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
-			device->SetRenderState(D3DRS_ALPHAREF, static_cast<DWORD>(96 * Opacity));
+			device->SetRenderState(D3DRS_ALPHAREF, 96);
 		}
 
 		auto* base = color ? color->texture.basemap : nullptr;
@@ -651,7 +594,7 @@ namespace Components
 		device->SetTexture(2, shine ? shine : base);
 
 		const float layers[4] = { tiling, tiling, camo ? 1.0f : 0.0f, shine ? 1.0f : 0.0f };
-		const float levels[4] = { 0.5f, 1.5f, Opacity, 0.0f };
+		const float levels[4] = { 0.5f, 1.5f, 0.0f, 0.0f };
 		device->SetPixelShaderConstantF(0, layers, 1);
 		device->SetPixelShaderConstantF(1, levels, 1);
 		return true;
@@ -887,8 +830,8 @@ namespace Components
 		{
 			DrawSkinned(device, scene.body, bodyMoves, mins, maxs);
 			if (!headMoves.empty()) DrawSkinned(device, scene.head, headMoves, mins, maxs);
-			if (!gunMoves.empty()) DrawSkinned(device, scene.gun, gunMoves, mins, maxs);
-			if (!secondMoves.empty()) DrawSkinned(device, scene.gun, secondMoves, mins, maxs);
+			if (!gunMoves.empty()) DrawSkinned(device, scene.gun, gunMoves, nullptr, nullptr);
+			if (!secondMoves.empty()) DrawSkinned(device, scene.gun, secondMoves, nullptr, nullptr);
 		};
 
 		D3DXMATRIX turn;
@@ -925,7 +868,7 @@ namespace Components
 			const auto tangent = std::tan(FOV * 0.5f);
 			const auto halfWidth = (maxs.y - mins.y) * 0.5f;
 			const auto halfHeight = (maxs.z - mins.z) * 0.5f;
-			CameraDistance = std::max<float>(halfHeight / tangent, halfWidth / (tangent * aspect)) * 1.06f + (maxs.x - mins.x) * 0.5f;
+			CameraDistance = std::max<float>(halfHeight / tangent, halfWidth * 1.3f / (tangent * aspect)) * 1.08f + (maxs.x - mins.x) * 0.5f;
 
 			D3DXMATRIX center;
 			D3DXMatrixTranslation(&center, -(mins.x + maxs.x) * 0.5f, -(mins.y + maxs.y) * 0.5f, -(mins.z + maxs.z) * 0.5f);
@@ -944,7 +887,7 @@ namespace Components
 	void CacPreview::RenderModel(IDirect3DDevice9* device)
 	{
 		const std::lock_guard _(SceneMutex);
-		if (!Current.body || BoxWidth <= 0.0f) return;
+		if (!Current.body) return;
 
 		IDirect3DSurface9* backBuffer = nullptr;
 		IDirect3DSurface9* oldTarget = nullptr;
@@ -969,7 +912,7 @@ namespace Components
 			const D3DVIEWPORT9 viewport =
 			{
 				static_cast<DWORD>(width * BOX_X), static_cast<DWORD>(height * BOX_Y),
-				static_cast<DWORD>(width * BoxWidth), static_cast<DWORD>(height * BOX_H),
+				static_cast<DWORD>(width * BOX_W), static_cast<DWORD>(height * BOX_H),
 				0.0f, 1.0f
 			};
 			device->SetViewport(&viewport);
@@ -1068,7 +1011,6 @@ namespace Components
 			Framed = false;
 		}
 
-		MeasureRoom();
 		const auto loadout = PreviewLoadout();
 
 		const auto key = std::format("{}|{}|{}|{}", loadout.weapon, loadout.attachments[0], loadout.attachments[1], loadout.camo);
