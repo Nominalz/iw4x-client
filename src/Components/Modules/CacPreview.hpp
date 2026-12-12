@@ -88,6 +88,7 @@ namespace Components
 
 		static void Draw();
 		static void LoadScene(const Loadout& loadout);
+		static bool ZoneUsable(const std::string& zone);
 		static void FindFactions();
 		static void PickFaction();
 		static std::string MenuVariable(const std::string& name);

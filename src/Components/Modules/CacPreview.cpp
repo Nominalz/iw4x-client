@@ -1,5 +1,6 @@
 #include "CacPreview.hpp"
 #include "FastFiles.hpp"
+#include "Zones.hpp"
 
 namespace Components
 {
@@ -108,6 +109,24 @@ namespace Components
 	D3DXMATRIX CacPreview::Framing;
 	float CacPreview::CameraDistance = 0.0f;
 
+	// Some installs keep an older copy of a team fastfile that this game cannot read,
+	// and trying to load one of those shuts the game down. So look before leaping
+	bool CacPreview::ZoneUsable(const std::string& zone)
+	{
+		std::string path = FastFiles::GetZoneLocation(zone.data());
+		path.append(zone);
+		path.append(".ff");
+
+		std::ifstream file(path, std::ios::binary);
+		char magic[8]{};
+		unsigned int version = 0;
+		if (!file.read(magic, sizeof(magic)) || !file.read(reinterpret_cast<char*>(&version), sizeof(version))) return false;
+		if (std::string_view(magic, 4) != "IWff") return false;
+
+		// The versions the game knows how to read
+		return version == XFILE_VERSION || (version >= VERSION_ALPHA2 && version <= 360) || (version >= 423 && version <= 461);
+	}
+
 	// Every soldier the game has to hand, with the head that belongs to each body
 	void CacPreview::FindFactions()
 	{
@@ -121,7 +140,7 @@ namespace Components
 
 		for (const auto& team : TEAMS)
 		{
-			if (FastFiles::Exists(team.zone)) Factions.emplace_back(team.body, team.head, team.name, team.zone);
+			if (FastFiles::Exists(team.zone) && ZoneUsable(team.zone)) Factions.emplace_back(team.body, team.head, team.name, team.zone);
 		}
 
 		// Anything already in memory, such as the ghillie suits the menu loads by itself
@@ -200,7 +219,7 @@ namespace Components
 		auto text = std::format("[F3]  {}   ({}/{})", Factions[Chosen].name, Chosen + 1, Factions.size());
 		{
 			const std::lock_guard _(SceneMutex);
-			if (!Current.body) text += "   loading...";
+			if (!Current.body || !Current.head) text += "   loading...";
 		}
 		float textColor[4] = { 1.0f, 1.0f, 1.0f, 0.75f };
 		Game::R_AddCmdDrawText(text.data(), std::numeric_limits<int>::max(), font, 14.0f,
@@ -1209,7 +1228,7 @@ namespace Components
 
 			// The fastfile may still be loading, so try again next frame
 			const std::lock_guard _(SceneMutex);
-			if (!Current.body) SceneKey.clear();
+			if (!Current.body || !Current.head) SceneKey.clear();
 		}
 
 		if (Problem.empty()) return;
