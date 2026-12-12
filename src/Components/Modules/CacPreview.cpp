@@ -58,6 +58,10 @@ namespace Components
 	std::mutex CacPreview::SceneMutex;
 	std::string CacPreview::Problem;
 	bool CacPreview::WasOpen = false;
+	std::vector<CacPreview::Faction> CacPreview::Factions;
+	int CacPreview::Chosen = 0;
+	bool CacPreview::KeyWasDown = false;
+	Dvar::Var CacPreview::PreviewFaction;
 	int CacPreview::OpenedAt = 0;
 	int CacPreview::DrawnAt = 0;
 	bool CacPreview::GlassPass = false;
@@ -68,6 +72,89 @@ namespace Components
 	bool CacPreview::Framed = false;
 	D3DXMATRIX CacPreview::Framing;
 	float CacPreview::CameraDistance = 0.0f;
+
+	// Every soldier the game has to hand, with the head that belongs to each body
+	void CacPreview::FindFactions()
+	{
+		std::unordered_set<std::string> models;
+		Game::DB_EnumXAssets(Game::XAssetType::ASSET_TYPE_XMODEL, [](Game::XAssetHeader header, void* data)
+		{
+			if (header.model && header.model->name) static_cast<std::unordered_set<std::string>*>(data)->emplace(header.model->name);
+		}, &models, false);
+
+		Factions.clear();
+
+		for (const auto& body : models)
+		{
+			if (!body.starts_with("mp_body_")) continue;
+
+			const auto suffix = body.substr(std::strlen("mp_body_"));
+
+			// The heads are named the same way, give or take the side's spelling
+			std::string head;
+			for (const auto& candidate : { "head_" + suffix, "head_allies_" + suffix.substr(suffix.find('_') + 1) })
+			{
+				if (models.contains(candidate)) head = candidate;
+			}
+			if (head.empty()) continue;
+
+			// A readable name: "op_sniper_ghillie_forest" becomes "OpFor Sniper Ghillie Forest"
+			std::string name;
+			std::string word;
+			for (auto i = 0u; i <= suffix.size(); ++i)
+			{
+				if (i < suffix.size() && suffix[i] != '_')
+				{
+					word += suffix[i];
+					continue;
+				}
+
+				if (word == "op" || word == "opforce") word = "OpFor";
+				else if (word == "ally" || word == "allies" || word == "tf141") word = "Task Force 141";
+				else if (word == "ranger") word = "Rangers";
+				else if (word == "seal") word = "Navy SEALs";
+				else if (word == "sas") word = "SAS";
+				else if (word == "russian" || word == "spetsnaz") word = "Spetsnaz";
+				else if (word == "militia") word = "Militia";
+				else if (!word.empty()) word[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(word[0])));
+
+				if (!word.empty()) name += (name.empty() ? "" : " ") + word;
+				word.clear();
+			}
+
+			Factions.emplace_back(body, head, name);
+		}
+
+		std::sort(Factions.begin(), Factions.end(), [](const Faction& first, const Faction& second) { return first.name < second.name; });
+	}
+
+	// F3 steps through them, and the choice is remembered
+	void CacPreview::PickFaction()
+	{
+		if (Factions.empty()) return;
+
+		const auto saved = PreviewFaction.get<int>();
+		if (saved >= 0 && saved < static_cast<int>(Factions.size())) Chosen = saved;
+
+		const auto down = Game::playerKeys[0].keys[Game::K_F3].down != 0;
+		if (down && !KeyWasDown)
+		{
+			Chosen = (Chosen + 1) % static_cast<int>(Factions.size());
+			PreviewFaction.set(Chosen);
+
+			const std::lock_guard _(SceneMutex);
+			Framed = false;
+		}
+		KeyWasDown = down;
+
+		auto* font = Game::R_RegisterFont("fonts/smallFont", 0);
+		if (!font) return;
+
+		const auto text = std::format("[F3]  {}   ({}/{})", Factions[Chosen].name, Chosen + 1, Factions.size());
+		float textColor[4] = { 1.0f, 1.0f, 1.0f, 0.75f };
+		Game::R_AddCmdDrawText(text.data(), std::numeric_limits<int>::max(), font, 14.0f,
+			(BOX_Y + BOX_H) * Renderer::Height() + 18.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
+	}
 
 	// The Create a Class menus keep what they are showing in these variables
 	std::string CacPreview::MenuVariable(const std::string& name)
@@ -190,8 +277,9 @@ namespace Components
 		};
 
 		Scene scene;
-		scene.body = static_cast<const Game::XModel*>(find(models, "mp_body_op_sniper_ghillie_forest"));
-		scene.head = static_cast<const Game::XModel*>(find(models, "head_op_sniper_ghillie_forest"));
+		const auto chosen = Chosen >= 0 && Chosen < static_cast<int>(Factions.size()) ? Factions[Chosen] : Faction{ "mp_body_op_sniper_ghillie_forest", "head_op_sniper_ghillie_forest", {} };
+		scene.body = static_cast<const Game::XModel*>(find(models, chosen.body));
+		scene.head = static_cast<const Game::XModel*>(find(models, chosen.head));
 		scene.loadout = loadout;
 		for (const auto& weapon : WEAPONS)
 		{
@@ -1003,6 +1091,7 @@ namespace Components
 		if (!WasOpen)
 		{
 			WasOpen = true;
+			FindFactions();
 			SceneKey.clear();
 			Slot = "primary";
 			OpenedAt = Game::Sys_Milliseconds();
@@ -1011,9 +1100,10 @@ namespace Components
 			Framed = false;
 		}
 
+		PickFaction();
 		const auto loadout = PreviewLoadout();
 
-		const auto key = std::format("{}|{}|{}|{}", loadout.weapon, loadout.attachments[0], loadout.attachments[1], loadout.camo);
+		const auto key = std::format("{}|{}|{}|{}|{}", Chosen, loadout.weapon, loadout.attachments[0], loadout.attachments[1], loadout.camo);
 		if (key != SceneKey)
 		{
 			// Draw the weapon again when a different one comes out
@@ -1037,6 +1127,8 @@ namespace Components
 		{
 			return;
 		}
+
+		PreviewFaction = Dvar::Register<int>("cac_preview_faction", 0, 0, 1024, Game::DVAR_ARCHIVE, "Which soldier the Create a Class preview shows");
 
 		Scheduler::Loop(Draw, Scheduler::Pipeline::RENDERER);
 		Renderer::OnBackendFrame(RenderModel);

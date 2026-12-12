@@ -46,6 +46,14 @@ namespace Components
 			}
 		};
 
+		// One of the soldiers that can be shown
+		struct Faction
+		{
+			std::string body;
+			std::string head;
+			std::string name;
+		};
+
 		struct Scene
 		{
 			const Game::XModel* body = nullptr;
@@ -64,6 +72,10 @@ namespace Components
 		static std::mutex SceneMutex;
 		static std::string Problem;
 		static bool WasOpen;
+		static std::vector<Faction> Factions;
+		static int Chosen;
+		static bool KeyWasDown;
+		static Dvar::Var PreviewFaction;
 		static int OpenedAt;
 		static int DrawnAt;
 		static std::string SceneKey;
@@ -74,6 +86,8 @@ namespace Components
 
 		static void Draw();
 		static void LoadScene(const Loadout& loadout);
+		static void FindFactions();
+		static void PickFaction();
 		static std::string MenuVariable(const std::string& name);
 		static std::string FocusedItem(const Game::menuDef_t* menu);
 		static Loadout PreviewLoadout();
