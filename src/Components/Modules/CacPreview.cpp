@@ -204,7 +204,7 @@ namespace Components
 		}
 		float textColor[4] = { 1.0f, 1.0f, 1.0f, 0.75f };
 		Game::R_AddCmdDrawText(text.data(), std::numeric_limits<int>::max(), font, 14.0f,
-			(BOX_Y + BOX_H) * Renderer::Height() + 18.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
+			Renderer::Height() - 12.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
 	}
 
 	// The Create a Class menus keep what they are showing in these variables
@@ -709,6 +709,40 @@ namespace Components
 		// other things in the texture's alpha channel, so testing it would punch holes in them
 		const std::string techset = material && material->techniqueSet && material->techniqueSet->name ? material->techniqueSet->name : "";
 		const auto alphaTest = techset.find("_t0") != std::string::npos ? 0x3000u : 0u;
+
+		// Temporary: record what each material provides, to chase down odd-looking soldiers
+		static std::unordered_set<const Game::Material*> reported;
+		if (material && reported.size() < 150 && reported.insert(material).second)
+		{
+			std::ofstream file("cacpreview_textures.txt", reported.size() == 1 ? std::ios::trunc : std::ios::app);
+			file << std::format("material {} techset {}\n", material->info.name ? material->info.name : "?", techset);
+
+			for (auto t = 0; material->textureTable && t < material->textureCount; ++t)
+			{
+				const auto& def = material->textureTable[t];
+				if (!def.u.image) continue;
+
+				D3DSURFACE_DESC desc{};
+				DWORD levels = 0;
+				auto* texture = def.u.image->texture.map;
+				if (texture && def.u.image->mapType == 3)
+				{
+					texture->GetLevelDesc(0, &desc);
+					levels = texture->GetLevelCount();
+				}
+
+				file << std::format("  semantic {} {} listed {}x{} loaded {}x{} levels {} format {} delayed {} semanticName {}\n",
+					static_cast<int>(def.semantic), def.u.image->name ? def.u.image->name : "?", def.u.image->width, def.u.image->height,
+					desc.Width, desc.Height, levels, static_cast<int>(desc.Format), def.u.image->delayLoadPixels ? 1 : 0, static_cast<int>(def.u.image->semantic));
+			}
+
+			for (auto i = 0; material->constantTable && i < material->constantCount; ++i)
+			{
+				const auto& entry = material->constantTable[i];
+				file << std::format("  constant {} = {} {} {} {}\n", std::string(entry.name, strnlen(entry.name, sizeof(entry.name))),
+					entry.literal[0], entry.literal[1], entry.literal[2], entry.literal[3]);
+			}
+		}
 
 		const auto glass = IsGlass(material);
 		device->SetRenderState(D3DRS_ALPHABLENDENABLE, glass);
