@@ -20,6 +20,8 @@ namespace Components
 
 		static symmetric_CTR CurrentCTR;
 
+		static const char* GetZoneLocation(const char* file);
+
 	private:
 		union Key
 		{
@@ -44,7 +46,6 @@ namespace Components
 
 		static Key CurrentKey;
 		static std::vector<std::string> ZonePaths;
-		static const char* GetZoneLocation(const char* file);
 		static void LoadInitialZones(Game::XZoneInfo *zoneInfo, unsigned int zoneCount, int sync);
 		static void LoadDLCUIZones(Game::XZoneInfo *zoneInfo, unsigned int zoneCount, int sync);
 		static void LoadGfxZones(Game::XZoneInfo *zoneInfo, unsigned int zoneCount, int sync);
