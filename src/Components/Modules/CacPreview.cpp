@@ -1,4 +1,5 @@
 #include "CacPreview.hpp"
+#include "FastFiles.hpp"
 
 namespace Components
 {
