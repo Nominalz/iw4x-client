@@ -88,6 +88,7 @@ namespace Components
 
 		static void Draw();
 		static void LoadScene(const Loadout& loadout);
+		static void LoadTextures(const Game::XModel* model);
 		static bool ZoneUsable(const std::string& zone);
 		static void FindFactions();
 		static void PickFaction();

@@ -301,6 +301,27 @@ namespace Components
 		return loadout;
 	}
 
+	// Soldiers kept in a team fastfile often have their pictures left on disk until a match
+	// needs them. Nothing asks for them in the menu, so ask here
+	void CacPreview::LoadTextures(const Game::XModel* model)
+	{
+		if (!model || !model->materialHandles) return;
+
+		const auto& lod = model->lodInfo[0];
+		for (auto s = 0; s < lod.numsurfs; ++s)
+		{
+			const auto* material = model->materialHandles[lod.surfIndex + s];
+			for (auto t = 0; material && material->textureTable && t < material->textureCount; ++t)
+			{
+				auto* image = material->textureTable[t].u.image;
+				if (!image || !image->delayLoadPixels || image->texture.basemap) continue;
+
+				// The game's own reader, the one it uses when a picture is wanted mid-game
+				Game::Image_LoadFromFileWithReader(image, reinterpret_cast<Game::Reader_t>(0x46CBF0));
+			}
+		}
+	}
+
 	// Finds the models and animations among the loaded assets
 	void CacPreview::LoadScene(const Loadout& loadout)
 	{
@@ -398,6 +419,10 @@ namespace Components
 			Problem = std::format("preview missing:{}{}{}{}{}", scene.body ? "" : " body", scene.head ? "" : " head",
 				scene.gun ? "" : " gun for " + loadout.weapon, scene.stance.data ? "" : " stance", scene.draw.data ? "" : " draw");
 		}
+
+		LoadTextures(scene.body);
+		LoadTextures(scene.head);
+		LoadTextures(scene.gun);
 
 		const std::lock_guard _(SceneMutex);
 		Current = std::move(scene);
@@ -718,7 +743,10 @@ namespace Components
 			for (auto t = 0; t < material->textureCount; ++t)
 			{
 				const auto& def = material->textureTable[t];
-				if (def.semantic == Game::TS_COLOR_MAP && !color) color = def.u.image;
+				const std::string_view textureName = def.u.image && def.u.image->name ? def.u.image->name : "";
+				const auto thermal = textureName.ends_with("_flir");
+
+				if (def.semantic == Game::TS_COLOR_MAP && !thermal && !color) color = def.u.image;
 				if (def.semantic == Game::TS_SPECULAR_MAP && !specular) specular = def.u.image;
 				if (def.semantic == Game::TS_DETAIL_MAP && !detail) detail = def.u.image;
 			}
