@@ -48,6 +48,39 @@ namespace Components
 			{ "javelin", "weapon_javelin" }, { "m79", "weapon_m79" }, { "riotshield", "weapon_riot_shield_mp" },
 		};
 
+		// The soldiers IW4x keeps in its own small team fastfiles, one example of each side.
+		// Picking one loads that fastfile, which is a few megabytes
+		struct TeamSoldier
+		{
+			const char* name;
+			const char* zone;
+			const char* body;
+			const char* head;
+		};
+
+		constexpr TeamSoldier TEAMS[] =
+		{
+			{ "Rangers", "iw4x_team_us_army", "mp_body_us_army_assault_a", "head_us_army_a" },
+			{ "Delta Force", "iw4x_team_delta_multicam", "mp_body_delta_elite_assault_aa", "head_delta_elite_a" },
+			{ "Navy SEALs", "iw4x_team_seals_udt", "mp_body_seal_udt_assault_a", "head_seal_udt_a" },
+			{ "SAS", "iw4x_team_sas_urban", "mp_body_sas_urban_assault", "head_sas_a" },
+			{ "GIGN", "iw4x_team_gign_paris", "mp_body_gign_paris_assault", "head_gign_a" },
+			{ "Task Force 141 - Desert", "iw4x_team_socom_141_desert", "mp_body_desert_tf141_assault_a", "head_tf141_desert_a" },
+			{ "Task Force 141 - Forest", "iw4x_team_socom_141_forest", "mp_body_forest_tf141_assault_a", "head_tf141_forest_a" },
+			{ "Task Force 141 - Arctic", "iw4x_team_socom_141_arctic", "mp_body_tf141_assault_a", "head_tf141_arctic_a" },
+			{ "Private Military", "iw4x_team_pmc_africa", "mp_body_pmc_africa_assault_a", "head_pmc_africa_a" },
+			{ "Spetsnaz - Airborne", "iw4x_team_opforce_airborne", "mp_body_airborne_assault_a", "head_airborne_a" },
+			{ "Spetsnaz - Arctic", "iw4x_team_opforce_arctic", "mp_body_opforce_arctic_assault_a", "head_opforce_arctic_a" },
+			{ "Russian Army - Urban", "iw4x_team_opforce_urban", "mp_body_russian_military_assault_a", "head_russian_military_aa" },
+			{ "Russian Army - Woodland", "iw4x_team_opforce_woodland", "mp_body_russian_military_assault_a_woodland", "head_russian_military_a" },
+			{ "Russian Army - Snow", "iw4x_team_opforce_snow", "mp_body_russian_military_assault_a_arctic", "head_russian_military_aa_arctic" },
+			{ "Russian Army - Airborne", "iw4x_team_opforce_air", "mp_body_russian_military_assault_a_airborne", "head_russian_military_aa" },
+			{ "OpFor", "iw4x_team_opfor", "mp_body_opforce_arab_assault_a", "head_opforce_arab_a" },
+			{ "Militia", "iw4x_team_militia", "mp_body_militia_assault_aa_blk", "head_militia_ba_blk" },
+			{ "African Militia", "iw4x_team_opforce_africa", "mp_body_africa_militia_assault_a", "head_africa_militia_a_mp" },
+			{ "Henchmen", "iw4x_team_opforce_henchmen", "mp_body_henchmen_assault_a", "head_henchmen_a" },
+		};
+
 		bool IsOneOf(const std::string& value, std::initializer_list<const char*> options)
 		{
 			return std::any_of(options.begin(), options.end(), [&](const char* option) { return value == option; });
@@ -60,6 +93,7 @@ namespace Components
 	bool CacPreview::WasOpen = false;
 	std::vector<CacPreview::Faction> CacPreview::Factions;
 	int CacPreview::Chosen = 0;
+	std::unordered_set<std::string> CacPreview::LoadedZones;
 	bool CacPreview::KeyWasDown = false;
 	Dvar::Var CacPreview::PreviewFaction;
 	int CacPreview::OpenedAt = 0;
@@ -83,6 +117,14 @@ namespace Components
 		}, &models, false);
 
 		Factions.clear();
+
+		for (const auto& team : TEAMS)
+		{
+			if (FastFiles::Exists(team.zone)) Factions.emplace_back(team.body, team.head, team.name, team.zone);
+		}
+
+		// Anything already in memory, such as the ghillie suits the menu loads by itself
+		std::vector<Faction> loaded;
 
 		for (const auto& body : models)
 		{
@@ -122,10 +164,14 @@ namespace Components
 				word.clear();
 			}
 
-			Factions.emplace_back(body, head, name);
+			if (std::none_of(Factions.begin(), Factions.end(), [&](const Faction& known) { return known.body == body; }))
+			{
+				loaded.emplace_back(body, head, name, "");
+			}
 		}
 
-		std::sort(Factions.begin(), Factions.end(), [](const Faction& first, const Faction& second) { return first.name < second.name; });
+		std::sort(loaded.begin(), loaded.end(), [](const Faction& first, const Faction& second) { return first.name < second.name; });
+		Factions.insert(Factions.end(), loaded.begin(), loaded.end());
 	}
 
 	// F3 steps through them, and the choice is remembered
@@ -150,7 +196,11 @@ namespace Components
 		auto* font = Game::R_RegisterFont("fonts/smallFont", 0);
 		if (!font) return;
 
-		const auto text = std::format("[F3]  {}   ({}/{})", Factions[Chosen].name, Chosen + 1, Factions.size());
+		auto text = std::format("[F3]  {}   ({}/{})", Factions[Chosen].name, Chosen + 1, Factions.size());
+		{
+			const std::lock_guard _(SceneMutex);
+			if (!Current.body) text += "   loading...";
+		}
 		float textColor[4] = { 1.0f, 1.0f, 1.0f, 0.75f };
 		Game::R_AddCmdDrawText(text.data(), std::numeric_limits<int>::max(), font, 14.0f,
 			(BOX_Y + BOX_H) * Renderer::Height() + 18.0f, 1.0f, 1.0f, 0.0f, textColor, Game::ITEM_TEXTSTYLE_SHADOWED);
@@ -234,6 +284,17 @@ namespace Components
 	// Finds the models and animations among the loaded assets
 	void CacPreview::LoadScene(const Loadout& loadout)
 	{
+		// A soldier from another fastfile needs that file brought in first
+		if (Chosen >= 0 && Chosen < static_cast<int>(Factions.size()))
+		{
+			const auto& zone = Factions[Chosen].zone;
+			if (!zone.empty() && LoadedZones.emplace(zone).second)
+			{
+				Game::XZoneInfo info = { zone.data(), 1, 0 };
+				Game::DB_LoadXAssets(&info, 1, 0);
+			}
+		}
+
 		using Assets = std::unordered_map<std::string, void*>;
 		Assets models, anims;
 
@@ -277,7 +338,7 @@ namespace Components
 		};
 
 		Scene scene;
-		const auto chosen = Chosen >= 0 && Chosen < static_cast<int>(Factions.size()) ? Factions[Chosen] : Faction{ "mp_body_op_sniper_ghillie_forest", "head_op_sniper_ghillie_forest", {} };
+		const auto chosen = Chosen >= 0 && Chosen < static_cast<int>(Factions.size()) ? Factions[Chosen] : Faction{ "mp_body_op_sniper_ghillie_forest", "head_op_sniper_ghillie_forest", {}, {} };
 		scene.body = static_cast<const Game::XModel*>(find(models, chosen.body));
 		scene.head = static_cast<const Game::XModel*>(find(models, chosen.head));
 		scene.loadout = loadout;
@@ -1110,6 +1171,10 @@ namespace Components
 			if (SceneKey.substr(0, SceneKey.find('|')) != loadout.weapon) DrawnAt = Game::Sys_Milliseconds();
 			SceneKey = key;
 			LoadScene(loadout);
+
+			// The fastfile may still be loading, so try again next frame
+			const std::lock_guard _(SceneMutex);
+			if (!Current.body) SceneKey.clear();
 		}
 
 		if (Problem.empty()) return;

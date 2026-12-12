@@ -52,6 +52,7 @@ namespace Components
 			std::string body;
 			std::string head;
 			std::string name;
+			std::string zone; // the fastfile the soldier lives in, if he is not loaded already
 		};
 
 		struct Scene
@@ -74,6 +75,7 @@ namespace Components
 		static bool WasOpen;
 		static std::vector<Faction> Factions;
 		static int Chosen;
+		static std::unordered_set<std::string> LoadedZones;
 		static bool KeyWasDown;
 		static Dvar::Var PreviewFaction;
 		static int OpenedAt;
