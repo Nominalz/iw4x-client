@@ -69,6 +69,8 @@ namespace Components
 		static std::string SceneKey;
 		static std::string Slot;
 		static bool Framed;
+		static float BoxWidth;
+		static float Opacity;
 		static D3DXMATRIX Framing;
 		static float CameraDistance;
 
@@ -76,6 +78,7 @@ namespace Components
 		static void LoadScene(const Loadout& loadout);
 		static std::string MenuVariable(const std::string& name);
 		static std::string FocusedItem(const Game::menuDef_t* menu);
+		static void MeasureRoom();
 		static Loadout PreviewLoadout();
 		static void BlendPose(Pose& pose, const Pose& over, float weight);
 
